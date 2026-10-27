@@ -1,0 +1,17 @@
+Canadian Adverse Driving Conditions (CADC) Dataset
+Copyright (c) Scale AI, Inc. and the University of Waterloo
+
+This converter processes data from the Canadian Adverse Driving Conditions dataset
+(http://cadcd.uwaterloo.ca/). The dataset is licensed under the Creative Commons
+Attribution-NonCommercial 4.0 International License (CC BY-NC 4.0) and is subject to the
+CADC Dataset Terms of Use of Scale AI, Inc. and the University of Waterloo (see
+cadc_devkit/LICENSE).
+
+Citation:
+  Pitropov, M., Garcia, D. E., Rebello, J., Smart, M., Wang, C., Czarnecki, K., Waslander, S.
+  Canadian adverse driving conditions dataset. The International Journal of Robotics
+  Research, 40(4-5):681-690, 2021.
+
+This converter reads the CADC files directly and does not depend on the official devkit
+(https://github.com/mpitropov/cadc_devkit), which is vendored in cadc_devkit/ for reference
+only. The NovAtel attitude convention follows the devkit's convert_novatel_to_pose.py.

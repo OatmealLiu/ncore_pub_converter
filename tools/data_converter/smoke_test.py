@@ -1,0 +1,169 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""End-to-end smoke test of the dataset converters: convert one known sequence per dataset, then validate it.
+
+The data root follows the raw-dataset layout (``<root>/pandaset/001``, ``<root>/kitti360/KITTI-360``, ...),
+which is shared by the full raw copies and by small local sample copies of the same sequences. Datasets whose
+input folder does not exist under the root are skipped.
+
+    bazel run //tools/data_converter:smoke_test -- --data-root /path/to/raw --output-dir /tmp/smoke
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import click
+
+from upath import UPath
+
+# Importing the converters registers their subcommands on the shared CLI group
+from tools.data_converter.aimotive.converter import aimotive_v4  # noqa: F401
+from tools.data_converter.argoverse2.converter import argoverse2_v4  # noqa: F401
+from tools.data_converter.cadc.converter import cadc_v4  # noqa: F401
+from tools.data_converter.cli import cli
+from tools.data_converter.kitti360.converter import kitti360_v4  # noqa: F401
+from tools.data_converter.lyft.converter import lyft_v4  # noqa: F401
+from tools.data_converter.once.converter import once_v4  # noqa: F401
+from tools.data_converter.pandaset.converter import pandaset_v4  # noqa: F401
+from tools.data_converter.truckdrive.converter import truckdrive_v4  # noqa: F401
+from tools.data_converter.validate_sequence import FAIL, ValidationReport, validate_sequences
+
+
+@dataclass(frozen=True)
+class SmokeCase:
+    """One converter invocation on a known sequence"""
+
+    root_subdir: str  # dataset root relative to the data root (raw-dataset layout)
+    command: str  # converter subcommand
+    sequence_id: str  # output sequence id (folder / meta name)
+    args: Tuple[str, ...]  # subcommand arguments selecting the sequence (and limiting its size)
+
+
+SMOKE_CASES: Dict[str, SmokeCase] = {
+    "pandaset": SmokeCase("pandaset", "pandaset-v4", "001", ("--sequence-id", "001")),
+    "aimotive": SmokeCase(
+        "aimotive",
+        "aimotive-v4",
+        "20220203-144759-00.34.30-00.34.45@Cali",
+        ("--sequence-id", "20220203-144759-00.34.30-00.34.45@Cali"),
+    ),
+    "lyft": SmokeCase(
+        "lyft",
+        "lyft-v4",
+        "host-a101-lidar0-1241893239199111666-1241893264098084346",
+        ("--sequence-id", "host-a101-lidar0-1241893239199111666-1241893264098084346"),
+    ),
+    "argoverse2": SmokeCase(
+        "argoverse/sensor",
+        "argoverse2-v4",
+        "02678d04-cc9f-3148-9f95-1ba66347dff9",
+        ("--split", "val", "--log-id", "02678d04-cc9f-3148-9f95-1ba66347dff9"),
+    ),
+    "cadc": SmokeCase("cadc/cadcd", "cadc-v4", "2019_02_27_0047", ("--sequence-id", "2019_02_27_0047")),
+    "once": SmokeCase("once", "once-v4", "000201", ("--sequence-id", "000201")),
+    "kitti360": SmokeCase(
+        "kitti360/KITTI-360",
+        "kitti360-v4",
+        "2013_05_28_drive_0003_sync",
+        ("--sequence-id", "2013_05_28_drive_0003_sync", "--max-frames", "60"),
+    ),
+    "truckdrive": SmokeCase("TruckDrive/TruckDrive", "truckdrive-v4", "scene_23_79", ("--sequence-id", "scene_23_79")),
+}
+
+
+@dataclass
+class SmokeResult:
+    dataset: str
+    status: str
+    seconds: float
+    message: str
+    report: Optional[ValidationReport] = None
+
+
+def run_case(
+    dataset: str,
+    case: SmokeCase,
+    data_root: UPath,
+    output_root: UPath,
+    frames_per_sensor: int,
+    overlay_dir: Optional[str],
+) -> SmokeResult:
+    """Convert the case's sequence and validate the result"""
+    root = data_root / case.root_subdir
+    if not root.exists():
+        return SmokeResult(dataset, "SKIP", 0.0, f"no input folder {root}")
+
+    output_dir = output_root / dataset
+    start = time.monotonic()
+    try:
+        cli.main(
+            args=["--root-dir", str(root), "--output-dir", str(output_dir), case.command, *case.args],
+            standalone_mode=False,
+        )
+    except Exception as e:  # noqa: BLE001 -- a failing conversion is a smoke-test result
+        logging.getLogger(__name__).exception("conversion of %s failed", dataset)
+        return SmokeResult(dataset, FAIL, time.monotonic() - start, f"conversion raised {type(e).__name__}: {e}")
+    seconds = time.monotonic() - start
+
+    meta = output_dir / case.sequence_id / f"{case.sequence_id}.json"
+    if not meta.exists():
+        return SmokeResult(dataset, FAIL, seconds, f"no sequence meta at {meta}")
+    report = validate_sequences([str(meta)], frames_per_sensor=frames_per_sensor, overlay_dir=overlay_dir)[0]
+    return SmokeResult(dataset, report.status, seconds, f"converted in {seconds:.0f} s", report)
+
+
+@click.command()
+@click.option(
+    "--data-root", type=str, required=True, help="Root in raw-dataset layout (full raw copy or local samples)"
+)
+@click.option("--output-dir", type=str, required=True, help="Where converted smoke-test sequences are written")
+@click.option(
+    "datasets",
+    "--dataset",
+    multiple=True,
+    type=click.Choice(sorted(SMOKE_CASES)),
+    help="Datasets to test (multiple value option; all available if not specified)",
+)
+@click.option("--frames-per-sensor", type=int, default=5, show_default=True, help="Frames validated per sensor")
+@click.option("--overlay-dir", type=str, default=None, help="Write lidar-to-camera overlay JPEGs to this folder")
+def main(
+    data_root: str, output_dir: str, datasets: Tuple[str, ...], frames_per_sensor: int, overlay_dir: Optional[str]
+):
+    """Convert one known sequence per dataset and validate the output."""
+    results: List[SmokeResult] = []
+    for dataset in datasets or sorted(SMOKE_CASES):
+        click.echo(f"### {dataset}")
+        result = run_case(
+            dataset, SMOKE_CASES[dataset], UPath(data_root), UPath(output_dir), frames_per_sensor, overlay_dir
+        )
+        if result.report is not None:
+            click.echo(result.report.format())
+        results.append(result)
+
+    click.echo("\nSmoke test summary:")
+    for r in results:
+        click.echo(f"  {r.dataset:12s} {r.status:5s} {r.message}")
+    if any(r.status == FAIL for r in results) or all(r.status == "SKIP" for r in results):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

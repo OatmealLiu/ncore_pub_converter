@@ -1,0 +1,70 @@
+.. SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+.. SPDX-License-Identifier: Apache-2.0
+
+PandaSet Dataset
+================
+
+The NCore PandaSet tool converts `PandaSet <https://pandaset.org>`_ sequences into NCore V4 format.
+It reads the PandaSet files (gzip-pickled pandas DataFrames and JSON) directly and does not depend
+on the `pandaset-devkit <https://github.com/scaleapi/pandaset-devkit>`_.
+
+.. _pandaset_data_conventions:
+
+Conventions
+-----------
+
+PandaSet provides 103 sequences of 8 s at 10 Hz with six cameras, two lidars and 3D cuboids on every
+frame; it has no radar.
+
+Ego Poses
+^^^^^^^^^
+``lidar/poses.json`` is the *vehicle* pose (x right, y forward, z up, origin about 0.25 m above the
+road), not the Pandar64 pose. It is re-axed to the NCore rig (x forward, y left, z up). The first rig
+pose is stored as the static ``world -> world_global`` pose, so ``world_global`` is the PandaSet
+sequence world frame. The raw GPS is kept as poses generic data.
+
+Extrinsics
+^^^^^^^^^^
+The static calibration comes from the devkit (``docs/static_extrinsic_calibration.yaml``); each entry
+maps Pandar64 points into a sensor frame. Per sequence, the Pandar64 pose in the vehicle frame is
+anchored through the front camera's world poses, and camera extrinsics are estimated from each
+camera's own world poses, so projections agree with PandaSet's camera poses.
+
+Camera Sensors
+^^^^^^^^^^^^^^
+    1. **camera_front** -- 1920x1080, narrow field of view
+    2. **camera_front_left**, **camera_front_right**, **camera_left**, **camera_right**,
+       **camera_back** -- 1920x1080, wide field of view
+
+The released images are already undistorted, so intrinsics are stored as
+:class:`~ncore.data.IdealPinholeCameraModelParameters` with global shutter. Repeated camera frames
+(same timestamp and image as the next frame) are dropped.
+
+LiDAR Sensors
+^^^^^^^^^^^^^
+    1. **lidar_top** -- Hesai Pandar64, 360 deg, 10 Hz
+    2. **lidar_front** -- Hesai PandarGT, forward-facing
+
+PandaSet ships both lidars' points in world coordinates, motion-compensated per point. Each point is
+mapped back into its sensor frame at its own timestamp, so NCore stores raw per-point-time rays (no
+structured model). The optional per-point semantic class is stored as frame generic data.
+
+Cuboids
+^^^^^^^
+Cuboids are stored relative to ``world_global`` at the lidar frame timestamp with the PandaSet
+``uuid`` as track id and the 27 native labels (snake_cased). PandaSet's width/length order and its
+``yaw = 0`` facing +y are converted to the NCore ``BBox3`` convention. The PandarGT-timed duplicate of
+objects annotated for both lidars is dropped by default.
+
+Usage
+-----
+
+.. code-block:: bash
+
+    bazel run //tools/data_converter/pandaset -- \
+        --root-dir /path/to/pandaset \
+        --output-dir /path/to/output \
+        pandaset-v4 \
+        --sequence-list $PWD/tools/data_converter/pandaset/valid_scenes.txt
+
+See ``tools/data_converter/pandaset/README.md`` for all options.

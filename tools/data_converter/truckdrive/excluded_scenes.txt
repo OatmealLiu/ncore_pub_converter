@@ -1,0 +1,795 @@
+# TruckDrive sequential train / val scenes left out of the conversion (not in valid_scenes.txt), with the measurement
+# that excluded them:
+# - trajectory_residual_m: after trimming end poses, a gt_trajectory pose is still more than 0.5 m off the smooth
+#   trajectory (POSE_MAX_RESIDUAL_M in utils.py; the converter refuses these scenes). 97 scenes.
+# - static_drift_p90_m: in the converted scene, the 90th percentile of the world-frame deviation of static boxes
+#   (traffic signs, road obstructions) from their track's median position exceeds 2 m: the trajectory or the track ids
+#   of the source annotations are inconsistent. 54 scenes.
+# - annotation quality (631 scenes; any of):
+#   near_static_p90_m: 90th percentile of that deviation for static boxes within 50 m of the truck above 0.5 m
+#     (Argoverse 2: median 0.07 m; kept TruckDrive scenes: <= 0.5 m);
+#   id_jump_tracks: tracks whose consecutive boxes < 0.5 s apart jump > 5 m at > 60 m/s, i.e. one Tracking_ID used
+#     for different objects (Argoverse 2: none);
+#   lidar_containment: below 40 % of the boxes near the truck hold lidar points.
+scene_2_14 trajectory_residual_m=0.99
+scene_3_41 trajectory_residual_m=0.71
+scene_3_55 trajectory_residual_m=0.55
+scene_3_62 trajectory_residual_m=0.67
+scene_3_129 trajectory_residual_m=1.30
+scene_3_146 trajectory_residual_m=0.69
+scene_3_153 trajectory_residual_m=1.16
+scene_3_158 trajectory_residual_m=1.40
+scene_3_161 trajectory_residual_m=0.52
+scene_3_164 trajectory_residual_m=0.73
+scene_3_166 trajectory_residual_m=0.71
+scene_3_181 trajectory_residual_m=1.68
+scene_3_187 trajectory_residual_m=1.27
+scene_3_196 trajectory_residual_m=1.00
+scene_3_203 trajectory_residual_m=1.48
+scene_3_211 trajectory_residual_m=1.28
+scene_3_219 trajectory_residual_m=1.25
+scene_3_221 trajectory_residual_m=1.11
+scene_3_259 trajectory_residual_m=0.62
+scene_4_11 trajectory_residual_m=1.33
+scene_4_28 trajectory_residual_m=2.82
+scene_4_29 trajectory_residual_m=0.55
+scene_4_36 trajectory_residual_m=0.76
+scene_4_43 trajectory_residual_m=1.09
+scene_4_47 trajectory_residual_m=1.37
+scene_4_50 trajectory_residual_m=1.05
+scene_4_55 trajectory_residual_m=1.31
+scene_4_56 trajectory_residual_m=1.13
+scene_4_64 trajectory_residual_m=0.60
+scene_4_77 trajectory_residual_m=1.08
+scene_4_87 trajectory_residual_m=0.74
+scene_5_10 trajectory_residual_m=2.19
+scene_5_25 trajectory_residual_m=1.39
+scene_6_1 trajectory_residual_m=0.56
+scene_6_55 trajectory_residual_m=1.12
+scene_6_61 trajectory_residual_m=1.09
+scene_6_92 trajectory_residual_m=1.08
+scene_6_101 trajectory_residual_m=0.94
+scene_7_32 trajectory_residual_m=2.31
+scene_7_34 trajectory_residual_m=0.57
+scene_8_6 trajectory_residual_m=1.22
+scene_8_34 trajectory_residual_m=1.22
+scene_8_36 trajectory_residual_m=1.17
+scene_8_42 trajectory_residual_m=0.58
+scene_9_10 trajectory_residual_m=1.09
+scene_9_13 trajectory_residual_m=1.22
+scene_9_14 trajectory_residual_m=1.37
+scene_9_19 trajectory_residual_m=1.11
+scene_9_36 trajectory_residual_m=1.23
+scene_9_45 trajectory_residual_m=1.47
+scene_9_59 trajectory_residual_m=1.02
+scene_9_68 trajectory_residual_m=0.52
+scene_9_79 trajectory_residual_m=1.77
+scene_9_83 trajectory_residual_m=1.37
+scene_9_90 trajectory_residual_m=0.55
+scene_9_102 trajectory_residual_m=2.11
+scene_9_106 trajectory_residual_m=1.68
+scene_9_107 trajectory_residual_m=0.61
+scene_9_114 trajectory_residual_m=1.32
+scene_10_16 trajectory_residual_m=0.52
+scene_10_17 trajectory_residual_m=0.88
+scene_10_23 trajectory_residual_m=0.81
+scene_10_25 trajectory_residual_m=0.64
+scene_10_57 trajectory_residual_m=1.02
+scene_10_59 trajectory_residual_m=0.87
+scene_10_62 trajectory_residual_m=0.53
+scene_10_64 trajectory_residual_m=2.86
+scene_10_74 trajectory_residual_m=0.72
+scene_10_77 trajectory_residual_m=4.14
+scene_10_80 trajectory_residual_m=1.47
+scene_10_88 trajectory_residual_m=2.44
+scene_10_89 trajectory_residual_m=1.34
+scene_10_97 trajectory_residual_m=1.32
+scene_10_100 trajectory_residual_m=0.54
+scene_10_118 trajectory_residual_m=0.99
+scene_10_123 trajectory_residual_m=0.80
+scene_10_130 trajectory_residual_m=0.66
+scene_10_137 trajectory_residual_m=1.41
+scene_10_150 trajectory_residual_m=0.56
+scene_10_151 trajectory_residual_m=1.14
+scene_10_152 trajectory_residual_m=0.79
+scene_10_157 trajectory_residual_m=0.88
+scene_11_1 trajectory_residual_m=0.89
+scene_11_9 trajectory_residual_m=1.30
+scene_11_12 trajectory_residual_m=1.66
+scene_11_15 trajectory_residual_m=1.17
+scene_12_15 trajectory_residual_m=1.29
+scene_12_23 trajectory_residual_m=1.46
+scene_12_38 trajectory_residual_m=1.14
+scene_13_14 trajectory_residual_m=1.16
+scene_37_11 trajectory_residual_m=0.62
+scene_38_28 trajectory_residual_m=0.79
+scene_40_40 trajectory_residual_m=0.81
+scene_41_8 trajectory_residual_m=1.05
+scene_42_13 trajectory_residual_m=0.52
+scene_44_3 trajectory_residual_m=0.66
+scene_44_26 trajectory_residual_m=0.94
+scene_3_210 static_drift_p90_m=2.93 static_drift_median_m=0.67
+scene_5_27 static_drift_p90_m=8.95 static_drift_median_m=0.30
+scene_6_31 static_drift_p90_m=2.65 static_drift_median_m=1.22
+scene_6_83 static_drift_p90_m=2.02 static_drift_median_m=0.66
+scene_6_111 static_drift_p90_m=54.58 static_drift_median_m=6.96
+scene_6_112 static_drift_p90_m=2.21 static_drift_median_m=0.58
+scene_7_6 static_drift_p90_m=5.31 static_drift_median_m=1.77
+scene_7_23 static_drift_p90_m=2.37 static_drift_median_m=1.29
+scene_7_30 static_drift_p90_m=2.84 static_drift_median_m=1.14
+scene_8_14 static_drift_p90_m=2.79 static_drift_median_m=1.24
+scene_8_38 static_drift_p90_m=4.78 static_drift_median_m=2.06
+scene_8_43 static_drift_p90_m=2.38 static_drift_median_m=1.15
+scene_9_97 static_drift_p90_m=2.85 static_drift_median_m=1.38
+scene_9_100 static_drift_p90_m=8.26 static_drift_median_m=2.38
+scene_9_105 static_drift_p90_m=5.34 static_drift_median_m=2.28
+scene_10_1 static_drift_p90_m=52.95 static_drift_median_m=21.75
+scene_10_6 static_drift_p90_m=3.37 static_drift_median_m=1.47
+scene_10_7 static_drift_p90_m=3.10 static_drift_median_m=1.72
+scene_10_10 static_drift_p90_m=8.33 static_drift_median_m=2.91
+scene_10_12 static_drift_p90_m=3.22 static_drift_median_m=1.19
+scene_10_34 static_drift_p90_m=5.99 static_drift_median_m=2.07
+scene_10_52 static_drift_p90_m=2.71 static_drift_median_m=0.64
+scene_10_60 static_drift_p90_m=3.02 static_drift_median_m=0.96
+scene_10_65 static_drift_p90_m=3.69 static_drift_median_m=2.00
+scene_10_72 static_drift_p90_m=2.21 static_drift_median_m=0.94
+scene_10_75 static_drift_p90_m=2.33 static_drift_median_m=0.95
+scene_10_83 static_drift_p90_m=3.55 static_drift_median_m=1.34
+scene_10_85 static_drift_p90_m=2.76 static_drift_median_m=1.00
+scene_10_103 static_drift_p90_m=3.52 static_drift_median_m=1.67
+scene_10_117 static_drift_p90_m=2.24 static_drift_median_m=0.58
+scene_10_124 static_drift_p90_m=3.86 static_drift_median_m=1.41
+scene_10_135 static_drift_p90_m=27.26 static_drift_median_m=10.09
+scene_12_36 static_drift_p90_m=2.55 static_drift_median_m=1.18
+scene_12_37 static_drift_p90_m=33.18 static_drift_median_m=0.75
+scene_21_51 static_drift_p90_m=2.92 static_drift_median_m=0.23
+scene_21_61 static_drift_p90_m=2.25 static_drift_median_m=0.23
+scene_21_77 static_drift_p90_m=56.99 static_drift_median_m=0.20
+scene_23_76 static_drift_p90_m=6.37 static_drift_median_m=0.33
+scene_28_24 static_drift_p90_m=2.76 static_drift_median_m=0.70
+scene_35_15 static_drift_p90_m=19.59 static_drift_median_m=0.32
+scene_36_32 static_drift_p90_m=20.07 static_drift_median_m=0.73
+scene_38_11 static_drift_p90_m=39.74 static_drift_median_m=4.10
+scene_38_18 static_drift_p90_m=45.91 static_drift_median_m=3.37
+scene_38_27 static_drift_p90_m=2.67 static_drift_median_m=1.14
+scene_44_1 static_drift_p90_m=2.15 static_drift_median_m=0.53
+scene_44_5 static_drift_p90_m=122.36 static_drift_median_m=12.71
+scene_44_8 static_drift_p90_m=57.82 static_drift_median_m=3.18
+scene_44_9 static_drift_p90_m=81.14 static_drift_median_m=0.83
+scene_44_12 static_drift_p90_m=209.16 static_drift_median_m=16.00
+scene_44_14 static_drift_p90_m=175.02 static_drift_median_m=11.84
+scene_44_18 static_drift_p90_m=92.11 static_drift_median_m=27.67
+scene_44_25 static_drift_p90_m=96.46 static_drift_median_m=14.02
+scene_44_46 static_drift_p90_m=92.11 static_drift_median_m=18.17
+scene_44_58 static_drift_p90_m=168.26 static_drift_median_m=19.46
+scene_1_1 id_jump_tracks=1
+scene_1_2 near_static_p90_m=0.51 id_jump_tracks=2
+scene_1_3 id_jump_tracks=1
+scene_1_4 near_static_p90_m=0.57
+scene_1_5 near_static_p90_m=0.59
+scene_1_6 near_static_p90_m=0.52
+scene_1_7 near_static_p90_m=0.86
+scene_1_14 id_jump_tracks=1
+scene_1_15 near_static_p90_m=0.98 id_jump_tracks=2
+scene_1_23 near_static_p90_m=0.99
+scene_1_24 id_jump_tracks=1
+scene_1_25 near_static_p90_m=0.60
+scene_1_31 near_static_p90_m=0.72 id_jump_tracks=1
+scene_1_33 id_jump_tracks=1
+scene_1_37 near_static_p90_m=1.06
+scene_2_1 near_static_p90_m=0.52
+scene_2_2 near_static_p90_m=0.70
+scene_2_4 near_static_p90_m=0.67
+scene_2_6 near_static_p90_m=0.60 id_jump_tracks=1
+scene_2_8 near_static_p90_m=1.00
+scene_2_12 near_static_p90_m=1.11
+scene_2_24 near_static_p90_m=0.94
+scene_2_26 near_static_p90_m=0.90
+scene_3_1 near_static_p90_m=0.54
+scene_3_4 near_static_p90_m=0.67
+scene_3_5 id_jump_tracks=3
+scene_3_6 id_jump_tracks=2
+scene_3_7 near_static_p90_m=0.51 id_jump_tracks=1
+scene_3_8 id_jump_tracks=1
+scene_3_9 near_static_p90_m=0.77
+scene_3_10 near_static_p90_m=0.71 id_jump_tracks=2
+scene_3_11 id_jump_tracks=1
+scene_3_15 near_static_p90_m=0.51
+scene_3_16 near_static_p90_m=0.72
+scene_3_18 near_static_p90_m=0.78 id_jump_tracks=1
+scene_3_20 near_static_p90_m=1.01
+scene_3_23 near_static_p90_m=0.53
+scene_3_24 near_static_p90_m=0.55
+scene_3_25 near_static_p90_m=0.51
+scene_3_28 id_jump_tracks=2
+scene_3_32 near_static_p90_m=1.20 id_jump_tracks=1
+scene_3_33 near_static_p90_m=0.94
+scene_3_35 near_static_p90_m=0.61
+scene_3_36 near_static_p90_m=0.96 id_jump_tracks=1
+scene_3_37 near_static_p90_m=0.76 id_jump_tracks=4
+scene_3_39 near_static_p90_m=0.86
+scene_3_40 id_jump_tracks=1
+scene_3_44 near_static_p90_m=0.92
+scene_3_49 id_jump_tracks=1
+scene_3_50 near_static_p90_m=1.30 id_jump_tracks=1
+scene_3_53 near_static_p90_m=0.53
+scene_3_56 near_static_p90_m=1.01
+scene_3_57 near_static_p90_m=0.79 id_jump_tracks=1
+scene_3_58 near_static_p90_m=0.76
+scene_3_60 id_jump_tracks=3
+scene_3_61 near_static_p90_m=0.65
+scene_3_64 id_jump_tracks=6
+scene_3_68 near_static_p90_m=0.61 id_jump_tracks=1
+scene_3_71 near_static_p90_m=0.61 id_jump_tracks=1
+scene_3_73 id_jump_tracks=1
+scene_3_74 near_static_p90_m=1.61
+scene_3_76 id_jump_tracks=1
+scene_3_77 near_static_p90_m=1.00
+scene_3_79 near_static_p90_m=0.51
+scene_3_81 near_static_p90_m=0.83
+scene_3_82 near_static_p90_m=0.59 id_jump_tracks=4
+scene_3_83 near_static_p90_m=0.79 id_jump_tracks=1
+scene_3_84 near_static_p90_m=0.54
+scene_3_86 near_static_p90_m=0.62
+scene_3_87 near_static_p90_m=0.88
+scene_3_88 near_static_p90_m=0.54
+scene_3_91 id_jump_tracks=1
+scene_3_96 id_jump_tracks=3
+scene_3_97 near_static_p90_m=1.08 id_jump_tracks=3
+scene_3_99 near_static_p90_m=0.55 id_jump_tracks=1
+scene_3_100 near_static_p90_m=0.79
+scene_3_101 near_static_p90_m=0.58
+scene_3_102 near_static_p90_m=12.59
+scene_3_103 near_static_p90_m=0.64
+scene_3_104 id_jump_tracks=2
+scene_3_107 near_static_p90_m=1.06
+scene_3_109 near_static_p90_m=0.94 id_jump_tracks=1
+scene_3_110 near_static_p90_m=0.52
+scene_3_114 id_jump_tracks=1
+scene_3_117 id_jump_tracks=3
+scene_3_118 near_static_p90_m=0.84 id_jump_tracks=2
+scene_3_119 id_jump_tracks=1
+scene_3_120 id_jump_tracks=1
+scene_3_121 near_static_p90_m=0.56
+scene_3_123 near_static_p90_m=0.60 id_jump_tracks=10
+scene_3_124 id_jump_tracks=1
+scene_3_126 near_static_p90_m=0.58
+scene_3_127 near_static_p90_m=15.35
+scene_3_128 near_static_p90_m=0.57
+scene_3_130 near_static_p90_m=1.20
+scene_3_131 near_static_p90_m=0.65
+scene_3_133 near_static_p90_m=1.31 id_jump_tracks=1
+scene_3_135 near_static_p90_m=0.63 id_jump_tracks=1
+scene_3_136 id_jump_tracks=1
+scene_3_139 near_static_p90_m=0.59
+scene_3_140 near_static_p90_m=1.01
+scene_3_141 near_static_p90_m=0.50
+scene_3_142 near_static_p90_m=0.74
+scene_3_143 id_jump_tracks=1
+scene_3_144 near_static_p90_m=0.71
+scene_3_147 near_static_p90_m=0.51 id_jump_tracks=3
+scene_3_149 near_static_p90_m=0.56
+scene_3_150 near_static_p90_m=0.59
+scene_3_151 near_static_p90_m=0.63 id_jump_tracks=2
+scene_3_152 near_static_p90_m=0.94
+scene_3_154 id_jump_tracks=1
+scene_3_157 near_static_p90_m=0.85
+scene_3_160 near_static_p90_m=1.13 id_jump_tracks=4
+scene_3_163 near_static_p90_m=0.77
+scene_3_170 id_jump_tracks=2
+scene_3_171 near_static_p90_m=0.62
+scene_3_172 near_static_p90_m=0.68 id_jump_tracks=1
+scene_3_173 id_jump_tracks=1
+scene_3_174 near_static_p90_m=0.56 id_jump_tracks=1
+scene_3_175 id_jump_tracks=1
+scene_3_176 near_static_p90_m=0.76
+scene_3_177 near_static_p90_m=0.65
+scene_3_178 id_jump_tracks=2
+scene_3_179 near_static_p90_m=0.63 id_jump_tracks=3
+scene_3_183 id_jump_tracks=2
+scene_3_184 id_jump_tracks=1
+scene_3_185 near_static_p90_m=0.55
+scene_3_186 near_static_p90_m=0.73
+scene_3_190 near_static_p90_m=1.02
+scene_3_192 near_static_p90_m=0.89 id_jump_tracks=1
+scene_3_193 id_jump_tracks=1
+scene_3_194 id_jump_tracks=1
+scene_3_199 near_static_p90_m=0.98 id_jump_tracks=2
+scene_3_202 near_static_p90_m=0.96
+scene_3_209 near_static_p90_m=2.37 id_jump_tracks=1
+scene_3_212 near_static_p90_m=1.03 id_jump_tracks=1
+scene_3_213 near_static_p90_m=1.01
+scene_3_214 id_jump_tracks=1
+scene_3_217 near_static_p90_m=0.57
+scene_3_222 near_static_p90_m=0.68 id_jump_tracks=1
+scene_3_223 near_static_p90_m=18.08 id_jump_tracks=1
+scene_3_224 near_static_p90_m=0.67
+scene_3_225 near_static_p90_m=0.51 id_jump_tracks=1
+scene_3_227 near_static_p90_m=0.68
+scene_3_228 near_static_p90_m=0.98
+scene_3_229 near_static_p90_m=0.81
+scene_3_232 near_static_p90_m=0.66
+scene_3_234 id_jump_tracks=3
+scene_3_235 near_static_p90_m=0.55
+scene_3_237 near_static_p90_m=0.77 id_jump_tracks=1
+scene_3_239 id_jump_tracks=2
+scene_3_248 id_jump_tracks=1
+scene_3_249 near_static_p90_m=0.71
+scene_3_250 near_static_p90_m=0.59 id_jump_tracks=2
+scene_3_251 id_jump_tracks=1
+scene_3_252 near_static_p90_m=0.70
+scene_3_253 near_static_p90_m=0.55 id_jump_tracks=2
+scene_3_256 near_static_p90_m=1.21
+scene_3_260 near_static_p90_m=1.46
+scene_3_261 near_static_p90_m=0.84
+scene_3_262 near_static_p90_m=0.53 id_jump_tracks=1
+scene_3_263 near_static_p90_m=0.53 id_jump_tracks=1
+scene_3_265 near_static_p90_m=1.15
+scene_3_266 near_static_p90_m=1.84
+scene_3_267 near_static_p90_m=0.84
+scene_3_268 near_static_p90_m=0.70
+scene_3_269 id_jump_tracks=1
+scene_3_270 near_static_p90_m=1.66
+scene_4_1 near_static_p90_m=0.86 id_jump_tracks=1
+scene_4_2 near_static_p90_m=0.59
+scene_4_6 near_static_p90_m=0.90
+scene_4_8 near_static_p90_m=0.51 id_jump_tracks=2
+scene_4_9 near_static_p90_m=0.55
+scene_4_12 near_static_p90_m=1.45
+scene_4_13 near_static_p90_m=0.84
+scene_4_16 near_static_p90_m=0.86
+scene_4_17 near_static_p90_m=1.04
+scene_4_21 near_static_p90_m=0.82
+scene_4_23 id_jump_tracks=1
+scene_4_24 near_static_p90_m=1.20 id_jump_tracks=1
+scene_4_25 near_static_p90_m=0.60
+scene_4_26 id_jump_tracks=1
+scene_4_30 near_static_p90_m=0.60
+scene_4_31 id_jump_tracks=1
+scene_4_33 near_static_p90_m=0.80 id_jump_tracks=1
+scene_4_34 id_jump_tracks=1
+scene_4_38 near_static_p90_m=0.71
+scene_4_41 near_static_p90_m=0.61
+scene_4_42 id_jump_tracks=1
+scene_4_49 near_static_p90_m=0.66 id_jump_tracks=2
+scene_4_51 near_static_p90_m=1.64 id_jump_tracks=1
+scene_4_53 near_static_p90_m=0.54
+scene_4_54 near_static_p90_m=0.51
+scene_4_57 near_static_p90_m=0.57 id_jump_tracks=1
+scene_4_58 near_static_p90_m=0.69
+scene_4_59 near_static_p90_m=1.73
+scene_4_65 near_static_p90_m=0.56
+scene_4_66 near_static_p90_m=0.70
+scene_4_67 near_static_p90_m=0.53
+scene_4_68 near_static_p90_m=0.96 id_jump_tracks=2
+scene_4_69 id_jump_tracks=1
+scene_4_70 near_static_p90_m=0.51
+scene_4_73 near_static_p90_m=1.15
+scene_4_74 near_static_p90_m=1.01
+scene_4_75 near_static_p90_m=0.53
+scene_4_79 id_jump_tracks=1
+scene_4_80 near_static_p90_m=0.74
+scene_4_83 id_jump_tracks=1
+scene_5_3 near_static_p90_m=1.38 id_jump_tracks=1
+scene_5_9 near_static_p90_m=0.80
+scene_5_23 near_static_p90_m=0.55
+scene_5_24 near_static_p90_m=0.64 id_jump_tracks=1
+scene_5_33 near_static_p90_m=0.68 id_jump_tracks=1
+scene_5_38 near_static_p90_m=1.00
+scene_5_41 near_static_p90_m=0.64
+scene_5_47 id_jump_tracks=3
+scene_5_48 near_static_p90_m=1.26 id_jump_tracks=2
+scene_5_49 id_jump_tracks=2
+scene_5_51 near_static_p90_m=0.50
+scene_5_52 near_static_p90_m=0.58 id_jump_tracks=1
+scene_5_53 id_jump_tracks=1
+scene_6_4 near_static_p90_m=0.61
+scene_6_5 near_static_p90_m=0.84
+scene_6_6 near_static_p90_m=1.56
+scene_6_7 near_static_p90_m=1.07
+scene_6_8 near_static_p90_m=0.82
+scene_6_9 near_static_p90_m=0.54 id_jump_tracks=1
+scene_6_12 near_static_p90_m=1.08
+scene_6_13 id_jump_tracks=3
+scene_6_14 near_static_p90_m=0.82 id_jump_tracks=1
+scene_6_18 near_static_p90_m=0.62
+scene_6_19 near_static_p90_m=0.52
+scene_6_23 near_static_p90_m=0.72 id_jump_tracks=1
+scene_6_24 near_static_p90_m=1.80 id_jump_tracks=1
+scene_6_25 near_static_p90_m=0.69
+scene_6_30 near_static_p90_m=1.36
+scene_6_33 near_static_p90_m=0.78 id_jump_tracks=6
+scene_6_35 id_jump_tracks=1
+scene_6_36 near_static_p90_m=0.71
+scene_6_38 near_static_p90_m=0.55
+scene_6_41 near_static_p90_m=0.79
+scene_6_43 near_static_p90_m=1.40
+scene_6_45 near_static_p90_m=0.52
+scene_6_46 id_jump_tracks=1
+scene_6_47 id_jump_tracks=2
+scene_6_50 near_static_p90_m=1.27
+scene_6_52 near_static_p90_m=1.09
+scene_6_53 near_static_p90_m=1.14
+scene_6_56 near_static_p90_m=0.64 id_jump_tracks=2
+scene_6_58 near_static_p90_m=0.79
+scene_6_59 near_static_p90_m=0.81
+scene_6_60 near_static_p90_m=0.61
+scene_6_63 near_static_p90_m=0.51
+scene_6_64 near_static_p90_m=0.58
+scene_6_66 near_static_p90_m=0.63
+scene_6_68 near_static_p90_m=0.86
+scene_6_70 near_static_p90_m=0.63 id_jump_tracks=1
+scene_6_73 near_static_p90_m=0.72
+scene_6_74 near_static_p90_m=1.02
+scene_6_75 near_static_p90_m=0.97
+scene_6_76 near_static_p90_m=0.61
+scene_6_81 near_static_p90_m=0.65
+scene_6_85 near_static_p90_m=0.75 id_jump_tracks=1
+scene_6_86 near_static_p90_m=0.85 id_jump_tracks=1
+scene_6_89 near_static_p90_m=0.58
+scene_6_91 near_static_p90_m=0.63 id_jump_tracks=1
+scene_6_93 near_static_p90_m=0.54
+scene_6_95 near_static_p90_m=0.97
+scene_6_96 near_static_p90_m=0.86
+scene_6_98 near_static_p90_m=0.64
+scene_6_100 near_static_p90_m=0.58
+scene_6_103 near_static_p90_m=1.56 id_jump_tracks=1
+scene_6_109 near_static_p90_m=1.77 id_jump_tracks=3
+scene_7_2 near_static_p90_m=1.15
+scene_7_3 near_static_p90_m=0.52
+scene_7_4 near_static_p90_m=1.19
+scene_7_5 near_static_p90_m=0.73
+scene_7_7 near_static_p90_m=0.72 id_jump_tracks=1
+scene_7_8 near_static_p90_m=0.53 id_jump_tracks=1
+scene_7_9 id_jump_tracks=1
+scene_7_10 near_static_p90_m=1.33 id_jump_tracks=1
+scene_7_11 id_jump_tracks=1
+scene_7_14 near_static_p90_m=0.62
+scene_7_15 id_jump_tracks=1
+scene_7_18 near_static_p90_m=0.68 id_jump_tracks=1
+scene_7_20 near_static_p90_m=0.66
+scene_7_21 near_static_p90_m=0.59
+scene_7_24 near_static_p90_m=0.58
+scene_7_26 near_static_p90_m=1.72
+scene_7_29 near_static_p90_m=0.71 lidar_containment=0.00
+scene_7_33 near_static_p90_m=1.16
+scene_8_2 near_static_p90_m=0.53
+scene_8_3 near_static_p90_m=0.55
+scene_8_4 near_static_p90_m=1.06
+scene_8_5 near_static_p90_m=1.36 id_jump_tracks=1
+scene_8_11 near_static_p90_m=1.06
+scene_8_12 near_static_p90_m=1.38
+scene_8_13 near_static_p90_m=0.62
+scene_8_15 near_static_p90_m=0.84
+scene_8_16 near_static_p90_m=1.35 id_jump_tracks=2
+scene_8_18 near_static_p90_m=1.34
+scene_8_20 near_static_p90_m=0.75
+scene_8_21 near_static_p90_m=0.64 id_jump_tracks=1
+scene_8_23 near_static_p90_m=0.72
+scene_8_24 near_static_p90_m=0.86 id_jump_tracks=1
+scene_8_26 id_jump_tracks=1
+scene_8_28 near_static_p90_m=0.77 id_jump_tracks=1
+scene_8_35 near_static_p90_m=1.48
+scene_8_40 near_static_p90_m=0.74
+scene_8_44 id_jump_tracks=1
+scene_8_45 near_static_p90_m=0.61
+scene_8_46 near_static_p90_m=0.60
+scene_8_51 near_static_p90_m=0.93 id_jump_tracks=1
+scene_8_52 id_jump_tracks=1
+scene_8_54 near_static_p90_m=1.20
+scene_8_56 near_static_p90_m=0.59
+scene_8_58 near_static_p90_m=0.87
+scene_8_59 near_static_p90_m=0.82
+scene_8_60 near_static_p90_m=0.50
+scene_8_61 id_jump_tracks=1
+scene_8_62 near_static_p90_m=0.95
+scene_9_3 near_static_p90_m=1.01
+scene_9_4 near_static_p90_m=1.57
+scene_9_7 near_static_p90_m=0.67
+scene_9_8 near_static_p90_m=0.59
+scene_9_9 near_static_p90_m=1.35 id_jump_tracks=1
+scene_9_15 near_static_p90_m=1.44
+scene_9_16 near_static_p90_m=1.15
+scene_9_17 near_static_p90_m=0.81 id_jump_tracks=1
+scene_9_18 near_static_p90_m=0.93
+scene_9_22 near_static_p90_m=1.29
+scene_9_23 near_static_p90_m=0.68
+scene_9_28 id_jump_tracks=3
+scene_9_29 id_jump_tracks=1
+scene_9_30 id_jump_tracks=1
+scene_9_31 near_static_p90_m=0.67
+scene_9_32 near_static_p90_m=1.14 id_jump_tracks=1
+scene_9_33 near_static_p90_m=0.94
+scene_9_34 near_static_p90_m=0.78 id_jump_tracks=2
+scene_9_35 near_static_p90_m=0.60
+scene_9_38 near_static_p90_m=0.51 id_jump_tracks=1
+scene_9_40 near_static_p90_m=1.44
+scene_9_43 near_static_p90_m=0.57
+scene_9_44 near_static_p90_m=1.37
+scene_9_46 near_static_p90_m=0.73
+scene_9_47 near_static_p90_m=0.55
+scene_9_48 near_static_p90_m=1.31 id_jump_tracks=1
+scene_9_49 near_static_p90_m=0.79
+scene_9_51 near_static_p90_m=0.57 id_jump_tracks=1
+scene_9_52 near_static_p90_m=0.69
+scene_9_55 near_static_p90_m=0.60
+scene_9_57 id_jump_tracks=1
+scene_9_58 near_static_p90_m=0.66
+scene_9_61 near_static_p90_m=0.69
+scene_9_62 near_static_p90_m=0.75
+scene_9_63 near_static_p90_m=0.69
+scene_9_64 near_static_p90_m=0.59
+scene_9_65 near_static_p90_m=1.22
+scene_9_67 near_static_p90_m=0.55
+scene_9_71 near_static_p90_m=1.04
+scene_9_72 near_static_p90_m=0.79
+scene_9_76 near_static_p90_m=0.76
+scene_9_77 near_static_p90_m=0.78
+scene_9_78 near_static_p90_m=0.68
+scene_9_80 near_static_p90_m=0.66
+scene_9_81 near_static_p90_m=2.89
+scene_9_82 near_static_p90_m=0.89
+scene_9_85 id_jump_tracks=1
+scene_9_87 id_jump_tracks=1
+scene_9_88 near_static_p90_m=0.69
+scene_9_91 near_static_p90_m=1.61 id_jump_tracks=1
+scene_9_94 near_static_p90_m=1.00
+scene_9_95 near_static_p90_m=0.66
+scene_9_99 near_static_p90_m=0.70 id_jump_tracks=1
+scene_9_101 near_static_p90_m=1.09
+scene_9_108 near_static_p90_m=0.76
+scene_9_109 near_static_p90_m=1.12
+scene_9_113 near_static_p90_m=0.50 id_jump_tracks=1
+scene_10_9 near_static_p90_m=0.91
+scene_10_13 id_jump_tracks=1
+scene_10_14 id_jump_tracks=1
+scene_10_15 near_static_p90_m=1.50 id_jump_tracks=1
+scene_10_18 near_static_p90_m=0.64 id_jump_tracks=1
+scene_10_19 id_jump_tracks=1
+scene_10_20 near_static_p90_m=1.38
+scene_10_24 near_static_p90_m=0.69
+scene_10_26 near_static_p90_m=0.58 id_jump_tracks=1
+scene_10_27 near_static_p90_m=0.58
+scene_10_28 near_static_p90_m=0.61 id_jump_tracks=1
+scene_10_30 near_static_p90_m=1.23
+scene_10_31 near_static_p90_m=0.89 id_jump_tracks=1
+scene_10_33 near_static_p90_m=0.86
+scene_10_35 id_jump_tracks=3
+scene_10_37 near_static_p90_m=1.99
+scene_10_39 near_static_p90_m=1.07 id_jump_tracks=2
+scene_10_40 id_jump_tracks=2
+scene_10_41 near_static_p90_m=1.42 id_jump_tracks=1
+scene_10_43 near_static_p90_m=0.75
+scene_10_44 near_static_p90_m=0.72 id_jump_tracks=2
+scene_10_45 near_static_p90_m=1.49
+scene_10_46 near_static_p90_m=1.43 id_jump_tracks=2
+scene_10_47 id_jump_tracks=1
+scene_10_50 near_static_p90_m=0.66
+scene_10_51 near_static_p90_m=1.07
+scene_10_53 near_static_p90_m=1.29 id_jump_tracks=3
+scene_10_54 id_jump_tracks=1
+scene_10_55 id_jump_tracks=3
+scene_10_58 id_jump_tracks=1
+scene_10_61 near_static_p90_m=0.69
+scene_10_63 near_static_p90_m=0.71
+scene_10_67 near_static_p90_m=0.53 id_jump_tracks=1
+scene_10_69 near_static_p90_m=0.79
+scene_10_70 near_static_p90_m=0.76
+scene_10_71 near_static_p90_m=0.82
+scene_10_73 near_static_p90_m=0.70
+scene_10_78 near_static_p90_m=0.58 id_jump_tracks=2
+scene_10_79 near_static_p90_m=0.53
+scene_10_81 near_static_p90_m=0.95
+scene_10_84 id_jump_tracks=2
+scene_10_87 near_static_p90_m=0.77
+scene_10_90 near_static_p90_m=0.82
+scene_10_91 near_static_p90_m=1.70
+scene_10_93 id_jump_tracks=1
+scene_10_94 near_static_p90_m=0.95
+scene_10_95 near_static_p90_m=0.81 id_jump_tracks=1
+scene_10_96 near_static_p90_m=1.21
+scene_10_99 near_static_p90_m=0.90
+scene_10_102 id_jump_tracks=1
+scene_10_104 near_static_p90_m=1.01
+scene_10_105 near_static_p90_m=0.65
+scene_10_106 near_static_p90_m=1.15
+scene_10_107 near_static_p90_m=0.82
+scene_10_108 near_static_p90_m=0.55
+scene_10_109 near_static_p90_m=0.56
+scene_10_110 near_static_p90_m=0.61 id_jump_tracks=1
+scene_10_111 near_static_p90_m=1.76
+scene_10_114 near_static_p90_m=0.84
+scene_10_116 near_static_p90_m=0.55 id_jump_tracks=1
+scene_10_119 id_jump_tracks=2
+scene_10_120 id_jump_tracks=3
+scene_10_121 near_static_p90_m=0.66 id_jump_tracks=1
+scene_10_122 near_static_p90_m=1.66 id_jump_tracks=1
+scene_10_127 id_jump_tracks=1
+scene_10_129 near_static_p90_m=2.16 id_jump_tracks=2
+scene_10_131 id_jump_tracks=1
+scene_10_133 near_static_p90_m=1.11
+scene_10_138 near_static_p90_m=1.22 id_jump_tracks=1
+scene_10_142 id_jump_tracks=1
+scene_10_146 near_static_p90_m=2.12
+scene_10_147 near_static_p90_m=0.54
+scene_10_149 near_static_p90_m=1.86
+scene_10_153 near_static_p90_m=0.98 id_jump_tracks=4
+scene_10_155 near_static_p90_m=0.63
+scene_10_156 near_static_p90_m=0.82
+scene_10_158 near_static_p90_m=0.73
+scene_10_160 near_static_p90_m=0.54
+scene_11_2 near_static_p90_m=0.52 id_jump_tracks=2
+scene_11_5 near_static_p90_m=0.66
+scene_11_6 near_static_p90_m=0.64
+scene_11_10 near_static_p90_m=0.57
+scene_11_14 near_static_p90_m=0.76
+scene_12_3 id_jump_tracks=1
+scene_12_4 near_static_p90_m=0.52
+scene_12_7 near_static_p90_m=0.95
+scene_12_10 near_static_p90_m=0.93
+scene_12_22 near_static_p90_m=0.58
+scene_12_26 near_static_p90_m=0.81
+scene_12_32 near_static_p90_m=0.54
+scene_12_33 near_static_p90_m=0.62 id_jump_tracks=1
+scene_12_42 near_static_p90_m=0.58
+scene_13_1 near_static_p90_m=0.68
+scene_13_9 id_jump_tracks=1
+scene_13_10 near_static_p90_m=0.63 id_jump_tracks=2
+scene_21_1 near_static_p90_m=0.79 id_jump_tracks=4
+scene_21_4 id_jump_tracks=1
+scene_21_6 near_static_p90_m=0.88
+scene_21_7 near_static_p90_m=0.85
+scene_21_8 near_static_p90_m=0.52 id_jump_tracks=4
+scene_21_12 near_static_p90_m=0.98
+scene_21_13 near_static_p90_m=29.82
+scene_21_16 near_static_p90_m=1.30 id_jump_tracks=1
+scene_21_19 id_jump_tracks=1
+scene_21_21 near_static_p90_m=0.59
+scene_21_23 near_static_p90_m=0.74
+scene_21_24 near_static_p90_m=0.67 id_jump_tracks=2
+scene_21_31 near_static_p90_m=0.79
+scene_21_33 id_jump_tracks=1
+scene_21_35 id_jump_tracks=3
+scene_21_36 near_static_p90_m=0.54
+scene_21_39 near_static_p90_m=0.72
+scene_21_40 near_static_p90_m=22.70
+scene_21_44 near_static_p90_m=0.69
+scene_21_46 near_static_p90_m=0.58
+scene_21_48 near_static_p90_m=0.86
+scene_21_49 near_static_p90_m=0.61 id_jump_tracks=1
+scene_21_52 near_static_p90_m=0.67 id_jump_tracks=2
+scene_21_55 near_static_p90_m=1.23 id_jump_tracks=2
+scene_21_58 near_static_p90_m=0.71
+scene_21_60 near_static_p90_m=1.02 id_jump_tracks=5
+scene_21_62 near_static_p90_m=0.91 id_jump_tracks=1
+scene_21_64 near_static_p90_m=0.98
+scene_21_65 near_static_p90_m=0.54
+scene_21_70 near_static_p90_m=0.81 id_jump_tracks=1
+scene_21_72 near_static_p90_m=0.57
+scene_21_73 near_static_p90_m=0.82
+scene_21_74 near_static_p90_m=0.94
+scene_21_75 id_jump_tracks=1
+scene_21_76 id_jump_tracks=1
+scene_21_80 near_static_p90_m=0.57
+scene_21_81 near_static_p90_m=0.75
+scene_21_82 near_static_p90_m=0.59
+scene_21_83 near_static_p90_m=0.82 id_jump_tracks=1
+scene_21_85 near_static_p90_m=0.50 id_jump_tracks=2
+scene_21_87 id_jump_tracks=1
+scene_21_88 near_static_p90_m=0.53
+scene_21_89 id_jump_tracks=2
+scene_21_90 id_jump_tracks=1
+scene_21_91 near_static_p90_m=0.88 id_jump_tracks=1
+scene_21_93 near_static_p90_m=0.55
+scene_21_96 near_static_p90_m=0.53
+scene_21_97 near_static_p90_m=0.62
+scene_21_98 near_static_p90_m=0.50
+scene_23_4 near_static_p90_m=0.59
+scene_23_18 near_static_p90_m=0.62
+scene_23_19 near_static_p90_m=0.65
+scene_23_21 near_static_p90_m=0.60
+scene_23_24 near_static_p90_m=0.58
+scene_23_25 near_static_p90_m=0.58
+scene_23_26 near_static_p90_m=0.54
+scene_23_33 near_static_p90_m=0.74
+scene_23_36 near_static_p90_m=0.64 id_jump_tracks=1
+scene_23_40 near_static_p90_m=0.93
+scene_23_43 near_static_p90_m=0.67
+scene_23_45 near_static_p90_m=1.11
+scene_23_46 near_static_p90_m=0.51
+scene_23_61 near_static_p90_m=0.55
+scene_23_62 near_static_p90_m=1.07
+scene_23_63 near_static_p90_m=0.55
+scene_23_64 near_static_p90_m=0.50
+scene_23_67 near_static_p90_m=0.51
+scene_23_77 id_jump_tracks=1
+scene_23_79 id_jump_tracks=1
+scene_23_80 near_static_p90_m=1.13
+scene_23_95 near_static_p90_m=0.56
+scene_23_98 near_static_p90_m=0.62
+scene_28_4 id_jump_tracks=1
+scene_28_5 near_static_p90_m=0.54
+scene_28_8 near_static_p90_m=0.61
+scene_28_10 near_static_p90_m=1.19
+scene_28_11 near_static_p90_m=0.52
+scene_28_12 near_static_p90_m=0.83
+scene_28_13 near_static_p90_m=0.54
+scene_28_14 near_static_p90_m=1.36
+scene_28_16 near_static_p90_m=0.87
+scene_28_17 near_static_p90_m=0.60
+scene_28_19 near_static_p90_m=0.94
+scene_28_20 near_static_p90_m=0.97 id_jump_tracks=1
+scene_28_22 near_static_p90_m=0.75
+scene_35_1 near_static_p90_m=0.69
+scene_35_8 near_static_p90_m=0.51
+scene_35_9 near_static_p90_m=0.65
+scene_35_11 near_static_p90_m=0.62
+scene_35_13 id_jump_tracks=1
+scene_35_16 id_jump_tracks=1
+scene_35_18 lidar_containment=0.26
+scene_35_24 near_static_p90_m=0.53 id_jump_tracks=9
+scene_35_32 near_static_p90_m=0.76
+scene_35_35 id_jump_tracks=1
+scene_35_40 id_jump_tracks=2
+scene_35_45 id_jump_tracks=1
+scene_35_48 id_jump_tracks=36
+scene_35_50 id_jump_tracks=2
+scene_36_3 near_static_p90_m=0.51
+scene_36_12 id_jump_tracks=1
+scene_36_19 near_static_p90_m=0.62
+scene_36_25 near_static_p90_m=0.56 id_jump_tracks=16
+scene_36_27 near_static_p90_m=0.54
+scene_36_35 near_static_p90_m=1.11
+scene_36_46 near_static_p90_m=0.80 id_jump_tracks=14
+scene_36_49 near_static_p90_m=0.57 id_jump_tracks=2
+scene_36_55 id_jump_tracks=7
+scene_37_1 near_static_p90_m=0.70 id_jump_tracks=3
+scene_37_3 near_static_p90_m=0.94
+scene_37_4 id_jump_tracks=1
+scene_37_5 near_static_p90_m=0.89
+scene_37_9 near_static_p90_m=0.59
+scene_37_14 near_static_p90_m=0.84
+scene_37_19 near_static_p90_m=1.04 id_jump_tracks=1
+scene_37_21 id_jump_tracks=1
+scene_37_30 id_jump_tracks=2
+scene_37_33 near_static_p90_m=1.08
+scene_37_34 id_jump_tracks=24
+scene_37_35 near_static_p90_m=0.54 id_jump_tracks=4
+scene_37_36 near_static_p90_m=0.80 id_jump_tracks=4
+scene_38_1 id_jump_tracks=1
+scene_38_8 near_static_p90_m=0.77 id_jump_tracks=1
+scene_38_10 near_static_p90_m=0.62
+scene_38_17 id_jump_tracks=1
+scene_38_19 near_static_p90_m=0.61
+scene_38_22 near_static_p90_m=1.03
+scene_38_23 near_static_p90_m=0.77 id_jump_tracks=1
+scene_38_26 near_static_p90_m=0.80 id_jump_tracks=1
+scene_38_29 near_static_p90_m=0.70
+scene_38_30 near_static_p90_m=0.56 id_jump_tracks=1
+scene_38_35 near_static_p90_m=0.80 id_jump_tracks=6
+scene_38_36 id_jump_tracks=1
+scene_38_37 near_static_p90_m=0.59
+scene_38_39 id_jump_tracks=1
+scene_38_40 near_static_p90_m=0.81 id_jump_tracks=6
+scene_38_42 near_static_p90_m=0.66 id_jump_tracks=1
+scene_38_43 id_jump_tracks=1
+scene_38_44 near_static_p90_m=0.51
+scene_38_66 id_jump_tracks=4
+scene_38_71 near_static_p90_m=1.10 id_jump_tracks=7
+scene_40_5 near_static_p90_m=1.22 id_jump_tracks=2
+scene_40_6 id_jump_tracks=1
+scene_40_16 near_static_p90_m=0.52
+scene_40_18 near_static_p90_m=1.26 id_jump_tracks=9
+scene_40_19 id_jump_tracks=6
+scene_40_21 near_static_p90_m=0.73
+scene_40_25 near_static_p90_m=0.78 id_jump_tracks=9
+scene_40_29 near_static_p90_m=0.57 id_jump_tracks=1
+scene_40_32 near_static_p90_m=1.17 id_jump_tracks=18
+scene_40_48 id_jump_tracks=5
+scene_42_1 near_static_p90_m=0.96
+scene_42_6 near_static_p90_m=0.67
+scene_42_15 near_static_p90_m=8.77
+scene_44_2 near_static_p90_m=0.59 id_jump_tracks=1
+scene_44_4 near_static_p90_m=0.90
+scene_44_20 near_static_p90_m=0.62 id_jump_tracks=2
+scene_44_56 id_jump_tracks=1

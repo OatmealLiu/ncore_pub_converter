@@ -1,0 +1,13 @@
+Lyft Level 5 Perception Dataset
+Copyright (c) 2019 Lyft, Inc.
+
+This converter processes data from the Lyft Level 5 perception dataset (the Kaggle
+"3D Object Detection for Autonomous Vehicles" release). The dataset is released under
+the Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License
+(CC BY-NC-SA 4.0); users must agree to the Lyft Level 5 dataset terms before
+downloading or using the data.
+
+This converter reads the dataset JSON tables and sensor files directly and does not
+depend on the Lyft dataset devkit (lyft_dataset_sdk, a fork of the nuScenes devkit,
+released under CC BY-NC-SA 4.0). The devkit copy in nuscenes-devkit-for-lyft/ is kept
+for reference only and is not built or imported.

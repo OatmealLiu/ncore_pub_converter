@@ -1,0 +1,18 @@
+TruckDrive Dataset
+Copyright (c) 2026 Torc Robotics, Inc. All rights reserved.
+
+This converter processes data from the TruckDrive dataset (TruckDrive v0.1, published by
+Torc Robotics, Inc.). The dataset is released under the Torc Robotics Non-Commercial
+License v1.0 (LICENSE-NONCOMMERCIAL.txt shipped with the dataset); Commercial Use requires
+a separate written license agreement with Torc Robotics (licensing@torc.ai). Converted
+NCore data is Adapted Material under that license.
+
+Required attribution for any permitted use or distribution of the dataset or Adapted Material:
+
+    "TruckDrive, provided by Torc Robotics, Inc., available at torc-ai.github.io/TruckDrive,
+    used under the Torc Robotics Non-Commercial License v1.0."
+
+This converter reads the TruckDrive zip archives directly and does not depend on the
+TruckDrive devkit (https://github.com/torc-ai/TruckDrive, Apache License 2.0). The class
+taxonomy in utils.py (label_mapping / mapped_categories) is reproduced from the devkit's
+metainfo.json.

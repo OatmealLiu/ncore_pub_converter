@@ -1,0 +1,14 @@
+KITTI-360 Dataset
+Copyright (c) 2021 Autonomous Vision Group, University of Tuebingen / MPI-IS,
+and Karlsruhe Institute of Technology
+
+This converter processes data from the KITTI-360 dataset
+(https://www.cvlibs.net/datasets/kitti-360/), which is released under the Creative
+Commons Attribution-NonCommercial-ShareAlike 3.0 License (CC BY-NC-SA 3.0).
+
+This converter reads the KITTI-360 files directly and does not depend on the
+kitti360Scripts devkit (https://github.com/autonomousvision/kitti360Scripts, MIT License).
+
+Parts of the 3D box parsing (parse_opencv_matrix in utils.py) and the label tables are
+adapted from py123d (https://github.com/kesai-labs/py123d), Copyright the py123d authors,
+licensed under the Apache License, Version 2.0.

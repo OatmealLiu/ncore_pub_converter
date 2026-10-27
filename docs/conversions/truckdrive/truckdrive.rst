@@ -1,0 +1,83 @@
+.. SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+.. SPDX-License-Identifier: Apache-2.0
+
+TruckDrive Dataset
+==================
+
+The NCore TruckDrive tool converts `TruckDrive <https://torc-ai.github.io/TruckDrive>`_ scenes (Torc
+Robotics, long-range highway trucking) into NCore V4 format. It reads the per-scene zip archives directly,
+without extracting them, and does not depend on the TruckDrive devkit.
+
+.. _truckdrive_data_conventions:
+
+Conventions
+-----------
+
+TruckDrive scenes are 15-25 s long. Rigs differ between recording batches (8, 11 or 15 cameras, Ouster
+sweeps or packets, radar in about 40% of the scenes), so sensors are enumerated per scene from the archives
+and the per-scene ROS TF tree. Timestamps are relative to the first sample of a scene; NCore timestamps
+add a 1 s offset (``time_offset_us`` in the sequence meta data).
+
+Ego Poses
+^^^^^^^^^
+``gt_trajectory.txt`` is the pose of the forward-center Aeva lidar at the 10 Hz Aeva timestamps. The rig is
+the FLU ``velodyne`` frame on the cab (the frame of the 3D boxes). The first rig pose is stored as the
+static ``world -> world_global`` pose, so ``world_global`` is the scene-local world frame (not gravity
+aligned, no geo-reference).
+
+The released trajectories contain glitches: 253 scenes start or end with 1-10 poses 0.5-5 m off the smooth
+trajectory, and 97 have 0.5-4 m glitches inside. End poses more than 0.5 m off a local quadratic fit are
+trimmed (with the sensor data and boxes outside the remaining interval); scenes with such poses inside are not
+converted (``excluded_scenes.txt``). 54 more scenes are excluded because their static boxes (traffic signs, road
+obstructions) do not stay in place in the world (90th percentile of their deviation from the track position
+above 2 m, against ~0.6 m in a typical scene): broken trajectories or track ids reused for different objects.
+Another 631 scenes are excluded for annotation quality: static boxes within 50 m of the truck deviating from their
+track position by more than 0.5 m (90th percentile), any track id reused for a different object (a jump of more
+than 5 m at over 60 m/s), or fewer than 40 % of the near boxes holding lidar points. This leaves 757 of the 1,539
+sequentially labelled train / val scenes; ``excluded_scenes.txt`` lists the others with the measurement.
+
+Camera Sensors
+^^^^^^^^^^^^^^
+Leopard AR0820 cameras, 3848x2168. The images are already undistorted, so intrinsics are stored as
+:class:`~ncore.data.IdealPinholeCameraModelParameters`. The cameras use a rolling shutter (top to bottom):
+the file timestamp is the readout start and the dataset's reference time (the Aeva frame time) is 27.9 ms
+later, so each frame spans ``[ts, ts + 55.8 ms]``.
+
+LiDAR Sensors
+^^^^^^^^^^^^^
+    1. **lidar_aeva_<position>** -- 7 Aeva FMCW lidars, 10 Hz
+    2. **lidar_ouster_<position>** -- Ouster OS1-128 (forward) and OS0-128 (sides), 10 Hz
+
+The Aeva lidars are released as one joint cloud per frame, already ego-motion compensated to the file
+timestamp; the cloud is split per unit into each unit's own frame. The absolute time base of the per-point
+time offsets is not documented and could not be determined reliably from the data, so by default the cloud
+is stored as a snapshot at the file timestamp (world geometry exact); an opt-in mode decompensates with an
+assumed time shift. Raw per-point Aeva fields (reflectivity, velocity, time offset) are kept as frame generic
+data. Ouster sweeps are raw, with per-point times; packet-mode batches are skipped.
+
+Radar Sensors
+^^^^^^^^^^^^^
+The joint Continental ARS540 cloud (20 Hz) is split by sensor id into the eight calibrated radars; the two
+radars without an extrinsic are dropped.
+
+Cuboids
+^^^^^^^
+Boxes are stored in the ``rig`` frame at the Aeva timestamp of their ``sync_key`` minus 27.9 ms (minus the
+scene's median annotation file-name lag, about 11 ms, in batch 1, whose file times cycle): although the
+annotations carry the Aeva-time pose, at highway speed their geometry matches the lidar only that much earlier, with ``<class-id>:<Tracking_ID>`` as track id (``Tracking_ID`` is numbered per class). 2D-only objects, DontCare classes and, by default, the
+ego cab and trailer are skipped. Class ids are the 9 coarse devkit classes or, optionally, the fine-grained
+``class-id``.
+
+Usage
+-----
+
+.. code-block:: bash
+
+    bazel run //tools/data_converter/truckdrive -- \
+        --root-dir /path/to/TruckDrive/TruckDrive \
+        --output-dir /path/to/output \
+        truckdrive-v4 \
+        --sequence-list $PWD/tools/data_converter/truckdrive/valid_scenes.txt
+
+See ``tools/data_converter/truckdrive/README.md`` for all options. TruckDrive is released under the Torc
+Robotics Non-Commercial License v1.0; see the converter's ``NOTICE`` for the required attribution.

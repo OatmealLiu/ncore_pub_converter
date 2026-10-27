@@ -6,7 +6,8 @@ Data Conversions
 
 NCore provides conversion tools for importing 3rd-party dataset formats into
 the NCore V4 component-based format. Supported formats include KITTI, nuScenes,
-Argoverse 2, Waymo, COLMAP (including ScanNet++), and PAI.
+Argoverse 2, Waymo, COLMAP (including ScanNet++), PAI, PandaSet, aiMotive, Lyft,
+ONCE, KITTI-360, TruckDrive and CADC.
 
 .. toctree::
    :maxdepth: 1
@@ -17,3 +18,10 @@ Argoverse 2, Waymo, COLMAP (including ScanNet++), and PAI.
    waymo/waymo
    colmap/colmap
    pai/pai
+   pandaset/pandaset
+   aimotive/aimotive
+   lyft/lyft
+   once/once
+   kitti360/kitti360
+   truckdrive/truckdrive
+   cadc/cadc

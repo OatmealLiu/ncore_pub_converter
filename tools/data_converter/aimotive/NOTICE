@@ -1,0 +1,11 @@
+aiMotive Multimodal Dataset
+Copyright (c) aiMotive Kft.
+
+This converter processes data from the aiMotive Multimodal Dataset. The dataset and its
+devkit (aimotive-dataset-loader, https://github.com/aimotive/aimotive_dataset) are released
+under the Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International License
+(CC BY-NC-SA 4.0); see the dataset's terms before downloading or using the data.
+
+This converter reads the aiMotive files directly and does not depend on the devkit. It uses
+laspy (BSD 2-Clause License) and lazrs (MIT License) to read the LAZ
+lidar files.

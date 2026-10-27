@@ -1,0 +1,12 @@
+ONCE Dataset (One millioN sCenEs)
+Copyright (c) 2021 Huawei Noah's Ark Lab and the ONCE dataset authors
+
+This converter processes data from the ONCE dataset. ONCE is released under the Creative
+Commons Attribution-NonCommercial-ShareAlike 4.0 International Public License
+(CC BY-NC-SA 4.0) together with additional terms of use that restrict it to non-commercial
+purposes such as academic research, teaching or scientific publications:
+https://once-for-auto-driving.github.io/terms_of_use.html
+
+This converter reads the ONCE files directly and does not depend on the ONCE devkit.
+The train / val / test sequence lists in utils.py are reproduced from the devkit's
+ImageSets/*.txt.

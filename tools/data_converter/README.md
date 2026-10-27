@@ -94,3 +94,46 @@ The library includes constants and a factory for the Velodyne HDL-32E:
 ```bash
 bazel test //tools/data_converter:pytest_structured_lidar_model_3_11
 ```
+
+## Post-Conversion Validation
+
+`validate_sequence.py` checks converted NCore V4 sequences independently of the source dataset. It opens each
+sequence through `SequenceLoaderV4` (the consumer-facing API) and reports PASS / WARN / FAIL per check:
+
+- **Format**: sequence interval; the `rig -> world` trajectory (strictly increasing time, rigid transforms,
+  coverage of the sequence interval, plausible speed / yaw rate, rig z up); `world -> world_global`; a static
+  `sensor -> rig` pose per sensor; frame windows inside the interval and strictly increasing; images decode to
+  the intrinsic resolution; unit-norm rays, per-ray timestamps inside their frame, valid distances, intensity in
+  [0, 1], structured-model elements in bounds; cuboids with existing reference frames, timestamps inside the
+  interval and positive dimensions.
+- **Geometry**: cuboids near the rig contain lidar points (all lidars combined, 0.5 m box margin; datasets
+  annotate occluded objects, so a share above 40% passes and only a share below 15% fails), and lidar points
+  project into the cameras.
+
+```bash
+# PATHS are sequence meta JSONs and/or output folders containing <seq>/<seq>.json
+bazel run //tools/data_converter:validate_sequence -- /path/to/output/pandaset \
+    --overlay-dir /tmp/overlays --json-out /tmp/validation.json
+```
+
+`--overlay-dir` writes one lidar-to-camera overlay per camera for a quick visual review. The process exits
+non-zero if any check fails.
+
+## Smoke Test
+
+`smoke_test.py` converts one known sequence per dataset (PandaSet, aiMotive, Lyft, ONCE, KITTI-360 (60 frames),
+TruckDrive, CADC, Argoverse 2) and validates the result. `--data-root` follows the raw-dataset layout
+(`<root>/pandaset/001`, `<root>/kitti360/KITTI-360`, `<root>/TruckDrive/TruckDrive`, `<root>/cadc/cadcd`, `<root>/argoverse/sensor`, ...),
+which is shared by the full raw copies and by small local copies of the same sequences; datasets without an
+input folder are skipped.
+
+```bash
+bazel run //tools/data_converter:smoke_test -- \
+    --data-root /path/to/raw --output-dir /path/to/smoke_tests [--dataset pandaset ...] [--overlay-dir DIR]
+```
+
+Unit tests of both tools run without data:
+
+```bash
+bazel test //tools/data_converter:pytest_validate_sequence_3_11 //tools/data_converter:pytest_converter_utils_3_11
+```

@@ -1,0 +1,12 @@
+PandaSet Dataset
+Copyright (c) 2020 Scale AI, Inc. and Hesai Photonics Technology Co., Ltd.
+
+This converter processes data from PandaSet. PandaSet is provided under the PandaSet
+Dataset Terms of Use (the LICENSE.txt shipped with every sequence) and is free for
+non-commercial and commercial use subject to those terms:
+https://scale.com/legal/pandaset-terms-of-use
+
+This converter reads the PandaSet files directly and does not depend on the
+pandaset-devkit (https://github.com/scaleapi/pandaset-devkit, Apache License 2.0).
+The static sensor calibration values in utils.py are reproduced from the devkit's
+docs/static_extrinsic_calibration.yaml.
