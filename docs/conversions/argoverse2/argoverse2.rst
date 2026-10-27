@@ -31,6 +31,9 @@ Camera Sensors
     8. **stereo_front_left** -- 1550x2048
     9. **stereo_front_right** -- 1550x2048
 
+Some logs (38 of the 850 annotated train / val logs) ship stereo images without stereo extrinsics; their
+stereo cameras are skipped.
+
 The released imagery for all nine cameras is already undistorted -- the official
 av2 devkit projects with the intrinsic matrix ``K`` only and does not load the
 distortion columns -- so camera intrinsics are stored using

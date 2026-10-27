@@ -37,6 +37,8 @@ py_library(
     srcs = [
         "converter.py",
     ],
+    # used by //tools/data_converter:smoke_test
+    visibility = ["//tools/data_converter:__pkg__"],
     deps = [
         ":pylib_utils",
         requirement("click"),

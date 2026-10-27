@@ -203,6 +203,12 @@ class Argoverse2Converter4(FileBasedDataConverter):
 
         # --- Determine active sensors -----------------------------------------
         camera_ids = self.get_active_camera_ids(list(CAMERA_NAMES))
+        # Some logs ship stereo images without stereo extrinsics (38 of the 850 annotated train / val logs);
+        # such cameras cannot be placed on the rig and are skipped.
+        uncalibrated = [c for c in camera_ids if c not in ego_se3_sensor]
+        if uncalibrated:
+            self.logger.warning(f"Skipping cameras without egovehicle_SE3_sensor extrinsics: {uncalibrated}")
+            camera_ids = [c for c in camera_ids if c in ego_se3_sensor]
         lidar_ids = self.get_active_lidar_ids(list(LIDAR_NAMES))
         radar_ids = self.get_active_radar_ids([])  # AV2 has no radar
 
@@ -210,7 +216,14 @@ class Argoverse2Converter4(FileBasedDataConverter):
         all_ts_us: List[int] = [int(pose_timestamps_us[0]), int(pose_timestamps_us[-1])]
         lidar_ts_ns = list_sensor_timestamps(log_dir, "lidar")
         if lidar_ts_ns:
-            all_ts_us += [_ns_to_us(lidar_ts_ns[0]), _ns_to_us(lidar_ts_ns[-1])]
+            # A sweep's points run up to ~100 ms past its (start) timestamp; the interval, and with it the
+            # extrapolated pose timeline, must cover every point time for the per-point decompensation.
+            first_sweep = read_lidar_sweep(log_dir / "sensors" / "lidar" / f"{lidar_ts_ns[0]}.feather")
+            last_sweep = read_lidar_sweep(log_dir / "sensors" / "lidar" / f"{lidar_ts_ns[-1]}.feather")
+            all_ts_us += [
+                _ns_to_us(lidar_ts_ns[0] + int(first_sweep.offset_ns.min(initial=0))),
+                _ns_to_us(lidar_ts_ns[-1] + int(last_sweep.offset_ns.max(initial=0))),
+            ]
         for cam_id in camera_ids:
             cam_ts_ns = list_sensor_timestamps(log_dir, "cameras", cam_id)
             if cam_ts_ns:

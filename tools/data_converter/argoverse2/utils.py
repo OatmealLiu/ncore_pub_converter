@@ -465,7 +465,13 @@ def derive_vlp32c_geometry(
         median_elev[~good] = np.interp(np.flatnonzero(~good), np.flatnonzero(good), median_elev[good])
 
     laser_order_high_to_low = np.argsort(-median_elev)  # laser indices, highest elevation first
-    elevations_rad = median_elev[laser_order_high_to_low].astype(np.float32)
+    elevations_desc = median_elev[laser_order_high_to_low]
+    # A laser without valid returns (e.g. blocked) gets an interpolated elevation, clamped to its neighbour's at
+    # the laser-index ends, which can tie; the structured model needs strictly descending rows, so ties are
+    # separated by a hair (its points keep their measured directions).
+    for i in range(1, VLP32C_N_BEAMS):
+        elevations_desc[i] = min(elevations_desc[i], elevations_desc[i - 1] - 1e-5)
+    elevations_rad = elevations_desc.astype(np.float32)
     laser_to_row = np.empty(VLP32C_N_BEAMS, dtype=np.int64)
     laser_to_row[laser_order_high_to_low] = np.arange(VLP32C_N_BEAMS)
     row = laser_to_row[laser_number_in_unit]

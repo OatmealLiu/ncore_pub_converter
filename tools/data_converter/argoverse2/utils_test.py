@@ -159,6 +159,15 @@ class TestVlp32cModelDerivation(unittest.TestCase):
         # The two stacked units spin oppositely in their own frames; cover the ccw case.
         self._check("ccw", revolutions=1.05)
 
+    def test_laser_without_returns(self) -> None:
+        # A laser without valid returns in the sweep (e.g. blocked; seen in AV2 log 4667e48c) gets an interpolated
+        # elevation, clamped to its neighbour's at the laser-index ends; the model still needs strictly sorted rows.
+        xyz, laser, offset, _, _ = _synthesize_sweep("cw", revolutions=1.05)
+        keep = laser != 0
+        geometry = derive_vlp32c_geometry(xyz[keep], laser[keep], offset[keep])
+        self.assertTrue(np.all(np.diff(geometry.elevations_rad) < 0))
+        self.assertEqual(build_vlp32c_model(geometry).n_rows, VLP32C_N_BEAMS)
+
     def test_model_generalizes_across_phase_shifted_frames(self) -> None:
         """The model derived from one sweep must reconstruct other sweeps accurately.
 

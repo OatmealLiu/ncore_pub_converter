@@ -47,7 +47,10 @@ bazel run //tools/data_converter/argoverse2 -- \
 
 ## Sensor Assumptions
 
-- **Cameras**: 9 cameras (7 ring + 2 stereo). AV2 imagery is shipped already
+- **Cameras**: 9 cameras (7 ring + 2 stereo). Some logs (38 of the 850 annotated
+  train / val logs) ship stereo images without stereo extrinsics in
+  `egovehicle_SE3_sensor.feather`; their stereo cameras are skipped with a warning.
+  AV2 imagery is shipped already
   undistorted -- the official av2 devkit projects with the intrinsic matrix `K`
   only and does not load the `k1, k2, k3` columns -- so the stored model is an
   ideal (distortion-free) pinhole (`IdealPinholeCameraModelParameters`). Because
