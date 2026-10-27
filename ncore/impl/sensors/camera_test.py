@@ -16,6 +16,7 @@
 import dataclasses
 import inspect
 import itertools
+import math
 import os
 import unittest
 
@@ -58,6 +59,7 @@ from ncore.impl.sensors.camera import (
     IdealPinholeCameraModel,
     OpenCVFisheyeCameraModel,
     OpenCVPinholeCameraModel,
+    _opencv_radial_max_valid_r2,
     camera_model_from_parameters,
     external_distortion_model_from_parameters,
     register_camera_model,
@@ -825,6 +827,65 @@ class TestPinholeCamera(CommonTestCase):
                     np.linalg.norm(expectedPoint2d - np.array(image_points.image_points.cpu())).item(),
                     MAX_DEVIATION_IN_IMAGE_COORDINATES,
                 )
+
+    def _strong_barrel_camera(self) -> OpenCVPinholeCameraModel:
+        """Wide-angle camera with strong barrel distortion (ONCE dataset ``cam01`` calibration)"""
+
+        return OpenCVPinholeCameraModel(
+            OpenCVPinholeCameraModelParameters(
+                resolution=np.array([1920, 1020], dtype=np.uint64),
+                shutter_type=ShutterType.GLOBAL,
+                principal_point=np.array([960.0, 510.0], dtype=np.float32),
+                focal_length=np.array([959.0, 959.0], dtype=np.float32),
+                radial_coeffs=np.array([-0.312, 0.102, -0.016, 0, 0, 0], dtype=np.float32),
+                tangential_coeffs=np.array([0.0003, -0.0004], dtype=np.float32),
+                thin_prism_coeffs=np.array([0, 0, 0, 0], dtype=np.float32),
+            ),
+            device=self.device,
+            dtype=self.dtype,
+        )
+
+    def test_strong_barrel_distortion_projects_up_to_fold(self):
+        """Image points within the one-to-one distortion domain are valid, even at radial scales far below 1
+
+        The distorted radius r * icD(r) of this lens peaks at a normalized radius of ~1.64 (~924 px from
+        the principal point, icD ~0.59) - image points up to there must round-trip, points of rays beyond the
+        fold must be invalid.
+        """
+
+        cam_model = self._strong_barrel_camera()
+
+        # analytic fold of r * (1 + k1 r^2 + k2 r^4 + k3 r^6): d/dr = 1 + 3 k1 r^2 + 5 k2 r^4 + 7 k3 r^6 = 0
+        k1, k2, k3 = -0.312, 0.102, -0.016
+        fold_r2 = min(x.real for x in np.roots([7 * k3, 5 * k2, 3 * k1, 1.0]) if abs(x.imag) < 1e-9 and x.real > 0)
+        self.assertAlmostEqual(cam_model._max_valid_r2, fold_r2, delta=1e-3)
+
+        # image points along the horizontal axis up to ~900 px off-center (the fixed [0.8, 1.2] radial
+        # scale window used previously rejected everything beyond ~700 px)
+        offsets = np.array([0.0, 300.0, 600.0, 700.0, 800.0, 880.0, 900.0])
+        image_points = np.stack([960.0 - offsets, np.full_like(offsets, 510.0)], axis=1)
+        rays = cam_model.image_points_to_camera_rays(to_torch(image_points, device=self.device, dtype=self.dtype))
+        reprojected = cam_model.camera_rays_to_image_points(rays)
+
+        self.assertTrue(bool(reprojected.valid_flag.all()))
+        tolerance = 0.05 if self.dtype == torch.float32 else 0.01
+        np.testing.assert_allclose(reprojected.image_points.cpu().numpy(), image_points, atol=tolerance)
+
+        # rays beyond the fold (normalized radius 1.8 > 1.64) would fold back into the image - invalid
+        beyond = to_torch(np.array([[1.8, 0.0, 1.0], [0.0, -1.8, 1.0]]), device=self.device, dtype=self.dtype)
+        self.assertFalse(bool(cam_model.camera_rays_to_image_points(beyond).valid_flag.any()))
+
+    def test_max_valid_r2_of_mild_and_pincushion_distortions(self):
+        """Mild barrel distortions fold close to the radius where the scale reaches ~0.8, pincushion never folds"""
+
+        # Waymo-like k1, k2: fold at r^2 ~0.81 where icD ~0.81
+        r2 = _opencv_radial_max_valid_r2(np.array([0.0424, -0.3417, 0, 0, 0, 0]))
+        icD = 1 + 0.0424 * r2 - 0.3417 * r2**2
+        self.assertAlmostEqual(r2, 0.807, delta=5e-3)
+        self.assertAlmostEqual(icD, 0.81, delta=5e-3)
+
+        self.assertEqual(_opencv_radial_max_valid_r2(np.array([0.1, 0.01, 0, 0, 0, 0])), math.inf)
+        self.assertEqual(_opencv_radial_max_valid_r2(np.zeros(6)), math.inf)
 
     def test_opencv_reference(self):
         """Validates the torch OpenCV-pinhole projection against the ``cv2.projectPoints`` reference"""

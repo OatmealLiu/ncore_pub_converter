@@ -1567,6 +1567,40 @@ class IdealPinholeCameraModel(PinholeCameraModel[types.IdealPinholeCameraModelPa
         return self._ideal_camera_rays_to_image_points(cam_rays, return_jacobians)
 
 
+def _opencv_radial_max_valid_r2(radial_coeffs: np.ndarray, max_radius: float = 10.0, samples: int = 100_001) -> float:
+    """Returns the squared normalized radius up to which an OpenCV rational radial distortion is one-to-one
+
+    The radial distortion maps the normalized radius ``r`` to ``r_d = r * icD(r)`` with the rational scale
+    ``icD(r) = (1 + k1 r^2 + k2 r^4 + k3 r^6) / (1 + k4 r^2 + k5 r^4 + k6 r^6)``. Projections are only
+    meaningful while ``r_d`` strictly increases with ``r`` and the scale stays positive - beyond that point
+    the polynomial folds back (several rays map to the same image radius) or flips the sign of coordinates.
+    Strong barrel distortions (large negative ``k1``) reach the fold well inside the image, at scales far
+    below one, so a fixed scale window would discard valid image regions.
+
+    The domain is evaluated numerically on ``[0, max_radius]`` (``max_radius = 10`` corresponds to rays
+    ~84 deg off-axis); ``inf`` is returned if the distortion is one-to-one on the whole range. Tangential
+    and thin-prism terms are not considered, they are small corrections relative to the radial part.
+    """
+
+    k = np.asarray(radial_coeffs, dtype=np.float64)
+    r = np.linspace(0.0, max_radius, samples, dtype=np.float64)
+    r_2 = r * r
+    numerator = 1.0 + r_2 * (k[0] + r_2 * (k[1] + r_2 * k[2]))
+    denominator = 1.0 + r_2 * (k[3] + r_2 * (k[4] + r_2 * k[5]))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        icD = numerator / denominator
+    r_d = r * icD
+
+    valid = (denominator > 0.0) & (icD > 0.0)
+    valid[1:] &= np.diff(r_d) > 0.0
+    if valid.all():
+        return math.inf
+
+    # largest sampled radius before the first invalid sample (radius 0 is always valid)
+    first_invalid = int(np.argmin(valid))
+    return float(r_2[max(first_invalid - 1, 0)])
+
+
 class OpenCVPinholeCameraModel(PinholeCameraModel[types.OpenCVPinholeCameraModelParameters]):
     """Camera model for OpenCV pinhole cameras"""
 
@@ -1608,6 +1642,10 @@ class OpenCVPinholeCameraModel(PinholeCameraModel[types.OpenCVPinholeCameraModel
         # closed-form ideal pinhole path. Reuses the parameters' own check (which also
         # accounts for external distortion).
         self._is_distortion_free: bool = camera_model_parameters.is_distortion_free
+
+        # Squared normalized radius bounding the domain in which the radial distortion is
+        # one-to-one (see `_opencv_radial_max_valid_r2`) - projections beyond it are invalid
+        self._max_valid_r2: float = _opencv_radial_max_valid_r2(camera_model_parameters.radial_coeffs)
 
     def get_parameters(self) -> types.OpenCVPinholeCameraModelParameters:
         """Returns the camera model parameters specific to the current camera model instance"""
@@ -1677,10 +1715,10 @@ class OpenCVPinholeCameraModel(PinholeCameraModel[types.OpenCVPinholeCameraModel
         uv_normalized = cam_rays_valid[:, :2] / cam_rays_valid[:, 2:3]  # [n,2]
         icD, delta_x, delta_y, r_2 = self.__compute_distortion(uv_normalized)
 
-        k_min_radial_dist = 0.8
-        k_max_radial_dist = 1.2
-
-        valid_radial = torch.logical_and(icD > k_min_radial_dist, icD < k_max_radial_dist)
+        # The radial distortion is only valid within its one-to-one domain: beyond it the
+        # distorted radius decreases again (the image folds back onto itself), or the scale
+        # factor turns non-positive (coordinates flip sign)
+        valid_radial = torch.logical_and(r_2 < self._max_valid_r2, icD > 0.0)
 
         # Project using ideal pinhole model (apply radial / tangential / thin-prism distortions)
         # in case radial distortion is within limits
@@ -1759,8 +1797,11 @@ class OpenCVPinholeCameraModel(PinholeCameraModel[types.OpenCVPinholeCameraModel
         return icD, delta_x, delta_y, r_2
 
     def __iterative_undistort(
-        self, image_points: torch.Tensor, stop_mean_of_squares_error_px2: float = 1e-12, max_iterations: int = 10
+        self, image_points: torch.Tensor, stop_mean_of_squares_error_px2: float = 1e-12, max_iterations: int = 30
     ) -> torch.Tensor:
+        # The fixed-point iteration converges linearly, with a rate that degrades towards the boundary of
+        # the one-to-one radial domain (strong barrel distortion), hence the generous iteration budget -
+        # it stops early as soon as all points converged
         # start by unprojecting points to rays using distortion-less ideal pinhole model only
         cam_rays_0 = (image_points - self.principal_point) / self.focal_length
 
