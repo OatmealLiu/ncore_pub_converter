@@ -15,3 +15,9 @@ bazel-*
 
 *.swp
 *.swo
+
+# local scratch folders (also in .bazelignore)
+tmp_outputs/*
+tmp_scripts/*
+tmp_reports/*
+tmp_code/*

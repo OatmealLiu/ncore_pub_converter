@@ -20,6 +20,13 @@ line-length = 120
 exclude = [
     # Prevent checking ci-cache files
     ".ci-keep",
+    # Vendored upstream dataset devkits, kept as published
+    "tools/data_converter/aimotive/aimotive-dataset-loader",
+    "tools/data_converter/cadc/cadc_devkit",
+    "tools/data_converter/lyft/nuscenes-devkit-for-lyft",
+    "tools/data_converter/man_truckscenes/man-truckscenes-devkit",
+    "tools/data_converter/once/once_devkit",
+    "tools/data_converter/truckdrive/TruckDrive",
 ]
 
 [tool.ruff.lint]

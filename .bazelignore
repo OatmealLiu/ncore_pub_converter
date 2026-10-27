@@ -20,3 +20,9 @@ modules
 
 .venv
 .worktrees
+
+# local scratch (see .gitignore)
+tmp_code
+tmp_outputs
+tmp_reports
+tmp_scripts

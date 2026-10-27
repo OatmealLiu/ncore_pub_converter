@@ -22,6 +22,8 @@
 -r requirements_colmap.in
 -r requirements_nuscenes.in
 -r requirements_argoverse2.in
+-r requirements_aimotive.in
+-r requirements_man_truckscenes.in
 -r requirements_pai.in
 
 # Public API restrictions for 3.11

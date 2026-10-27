@@ -36,9 +36,11 @@ pip_compile(
     size = "medium",
     args = PIP_COMPILE_ARGS,
     data = [
+        ":requirements_aimotive.in",
         ":requirements_argoverse2.in",
         ":requirements_colmap.in",
         ":requirements_docs.in",
+        ":requirements_man_truckscenes.in",
         ":requirements_ncore.in",
         ":requirements_nuscenes.in",
         ":requirements_pai.in",
