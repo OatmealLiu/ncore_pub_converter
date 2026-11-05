@@ -260,6 +260,21 @@ class TestMatching(unittest.TestCase):
         self.assertEqual((unmatched_old, unmatched_new), ([2], [2]))
         self.assertEqual(match_boxes(old, new, 0)[0], [])
 
+    def test_match_boxes_prefers_the_pose_over_the_nearest_time(self):
+        """A box captured 95 ms before its frame is nearer in time to the previous frame's stamp; its pose decides"""
+        from tools.data_converter.compare_sequences import Box
+
+        def box(t: int, x: float) -> Box:
+            T = np.eye(4)
+            T[0, 3] = x
+            return Box("a", t, "car", np.ones(3), T)
+
+        old = [box(100_000, 1.0), box(200_000, 2.0)]  # frame stamps, the object moving 1 m per frame
+        new = [box(105_000, 2.0), box(5_000, 1.0)]  # capture stamps of the same two boxes
+        pairs, unmatched_old, unmatched_new = match_boxes(old, new, 110_000)
+        self.assertEqual(sorted(pairs), [(0, 1), (1, 0)])
+        self.assertEqual((unmatched_old, unmatched_new), ([], []))
+
 
 if __name__ == "__main__":
     unittest.main()

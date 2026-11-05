@@ -170,8 +170,10 @@ def match_ends(ends_old: np.ndarray, ends_new: np.ndarray, tol_us: int) -> List[
 def match_boxes(
     old: Sequence[Box], new: Sequence[Box], time_tol_us: int
 ) -> Tuple[List[Tuple[int, int]], List[int], List[int]]:
-    """(matched (old, new) index pairs, unmatched old, unmatched new): exact (track, time) first, then per track the
-    nearest remaining time within ``time_tol_us``"""
+    """(matched (old, new) index pairs, unmatched old, unmatched new): exact (track, time) first; then, per track,
+    candidates within ``time_tol_us`` paired by the smallest world_global translation difference (a re-stamped box
+    keeps its pose, while the time alone is ambiguous: a capture 95 ms before its frame lies nearer the previous
+    frame's stamp)"""
     exact = {(b.track_id, b.timestamp_us): j for j, b in enumerate(new)}
     pairs: List[Tuple[int, int]] = []
     rest_old: List[int] = []
@@ -183,20 +185,24 @@ def match_boxes(
             taken.add(j)
         else:
             rest_old.append(i)
-    unmatched_old: List[int] = []
     by_track: Dict[str, List[int]] = defaultdict(list)
     for j, b in enumerate(new):
         if j not in taken:
             by_track[b.track_id].append(j)
-    for i in rest_old:
-        cands = [j for j in by_track.get(old[i].track_id, []) if j not in taken]
-        if time_tol_us > 0 and cands:
-            j = min(cands, key=lambda c: abs(new[c].timestamp_us - old[i].timestamp_us))
-            if abs(new[j].timestamp_us - old[i].timestamp_us) <= time_tol_us:
-                pairs.append((i, j))
-                taken.add(j)
-                continue
-        unmatched_old.append(i)
+    candidates: List[Tuple[float, int, int]] = []
+    if time_tol_us > 0:
+        for i in rest_old:
+            for j in by_track.get(old[i].track_id, []):
+                if abs(new[j].timestamp_us - old[i].timestamp_us) <= time_tol_us:
+                    d = float(np.linalg.norm(old[i].T_world_global[:3, 3] - new[j].T_world_global[:3, 3]))
+                    candidates.append((d, i, j))
+    matched_old: Set[int] = set()
+    for _, i, j in sorted(candidates):
+        if i not in matched_old and j not in taken:
+            pairs.append((i, j))
+            matched_old.add(i)
+            taken.add(j)
+    unmatched_old = [i for i in rest_old if i not in matched_old]
     unmatched_new = [j for j in range(len(new)) if j not in taken]
     return pairs, unmatched_old, unmatched_new
 
@@ -471,7 +477,13 @@ def _compare_sensor(
         getattr(s_old, "model_parameters", None), getattr(s_new, "model_parameters", None)
     ):
         problems.append(f"{sensor_id}: {'intrinsics' if kind == 'camera' else 'lidar model'} changed")
-    entry["data"] = _compare_data(sensor_id, kind, s_old, s_new, pairs, data_frames, intended, problems, shift_us)
+    frame_new = s_new.frames_timestamps_us.astype(np.int64)
+    in_windows = [
+        bool(any(int(frame_new[j][0]) <= hi and int(frame_new[j][1]) >= lo for lo, hi in windows)) for _, j in pairs
+    ]
+    entry["data"] = _compare_data(
+        sensor_id, kind, s_old, s_new, pairs, data_frames, intended, problems, shift_us, in_windows
+    )
     return entry
 
 
@@ -485,18 +497,24 @@ def _compare_data(
     intended: Set[str],
     problems: List[str],
     shift_us: int = 0,
+    in_windows: Sequence[bool] = (),
 ) -> Dict[str, Any]:
     """Data equality of up to ``data_frames`` matched frames, with the max differences (per-ray times after removing
-    a declared Ouster ``shift_us``)"""
+    a declared Ouster ``shift_us``). Rays of frames inside a declared pose window (``in_windows``: extrapolated or
+    bridged poses, which a converter's de-skew uses) may differ up to the de-skew tolerances; such frames are always
+    among the compared ones and reported apart (``window_frames``)."""
     out: Dict[str, Any] = {"frames": 0}
     if not pairs or data_frames <= 0:
         return out
     time_tol = SWEEP_PERIOD_TOL_US if (kind == "lidar" and "sweep_period" in intended) else 0
     dir_tol, dist_tol = (DESKEW_TOL_DEG, DESKEW_TOL_M) if "deskew_rounding" in intended else (0.0, 0.0)
     diffs: Dict[str, float] = defaultdict(float)
-    for k in _sample_indices(len(pairs), data_frames):
+    window_diffs: Dict[str, float] = defaultdict(float)
+    picks = sorted(set(_sample_indices(len(pairs), data_frames)) | {k for k, w in enumerate(in_windows) if w})
+    for k in picks:
         i, j = pairs[k]
         out["frames"] += 1
+        target = window_diffs if (k < len(in_windows) and in_windows[k]) else diffs
         if kind == "camera":
             a = s_old.get_frame_data(i).get_encoded_image_data()
             b = s_new.get_frame_data(j).get_encoded_image_data()
@@ -520,9 +538,9 @@ def _compare_data(
         r_new = np.asarray(s_new.get_frame_ray_bundle_return_distance_m(j, 0), np.float64)
         t_old = np.asarray(s_old.get_frame_ray_bundle_timestamp_us(i), np.int64)
         t_new = np.asarray(s_new.get_frame_ray_bundle_timestamp_us(j), np.int64)
-        diffs["direction_deg_max"] = max(diffs["direction_deg_max"], float(ang.max()) if len(ang) else 0.0)
-        diffs["distance_m_max"] = max(
-            diffs["distance_m_max"], float(np.abs(r_old - r_new).max()) if len(r_old) else 0.0
+        target["direction_deg_max"] = max(target["direction_deg_max"], float(ang.max()) if len(ang) else 0.0)
+        target["distance_m_max"] = max(
+            target["distance_m_max"], float(np.abs(r_old - r_new).max()) if len(r_old) else 0.0
         )
         dtime = np.abs(t_new - t_old - shift_us)
         diffs["time_us_max"] = max(diffs["time_us_max"], float(dtime.max()) if len(dtime) else 0.0)
@@ -533,6 +551,13 @@ def _compare_data(
                 diffs["intensity_max"], float(np.abs(i_old - i_new).max()) if len(i_old) else 0.0
             )
     out.update(diffs)
+    if window_diffs:
+        out["window_frames"] = dict(window_diffs)
+        if window_diffs["direction_deg_max"] > DESKEW_TOL_DEG or window_diffs["distance_m_max"] > DESKEW_TOL_M:
+            problems.append(
+                f"{sensor_id}: rays in declared pose windows differ by up to {window_diffs['direction_deg_max']:.2e} deg"
+                f" / {window_diffs['distance_m_max']:.2e} m (> {DESKEW_TOL_DEG} deg / {DESKEW_TOL_M} m)"
+            )
     if diffs.get("image_bytes_differ"):
         problems.append(f"{sensor_id}: image bytes differ in {int(diffs['image_bytes_differ'])} frames "
                         f"(max pixel difference {diffs['pixel_diff_max']:.0f})")  # fmt: skip
