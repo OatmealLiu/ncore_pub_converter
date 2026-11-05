@@ -910,6 +910,9 @@ class Kitti360Converter4(FileBasedDataConverter):
         labelled = {o.timestamp_us for o in observations}
         empty = [int(t) for t in frame_ts if int(t) not in labelled]
         self.logger.info(f"{n_dynamic} dynamic and {n_static} static cuboid observations, {len(empty)} empty frames")
+        # time order (stable): a static object's globalId can appear in several annotation windows, and its boxes are
+        # emitted window by window, so without the sort a track could step back in time in storage order
+        observations.sort(key=lambda o: o.timestamp_us)
         return observations, empty
 
 
