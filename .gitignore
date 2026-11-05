@@ -21,3 +21,6 @@ tmp_outputs/*
 tmp_scripts/*
 tmp_reports/*
 tmp_code/*
+
+# converter provenance stamp (written by tmp_scripts/ord_sync_code.sh)
+tools/data_converter/BUILD_PROVENANCE.json

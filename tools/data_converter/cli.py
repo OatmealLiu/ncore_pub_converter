@@ -99,3 +99,31 @@ def cli(ctx, *_, **kwargs):
     # If the debug flag is set, add a breakpoint and wait for remote debugger
     if ctx.obj.debug:
         breakpoint(port=ctx.obj.debug_port)
+
+
+def public_converter_options(f):
+    """Subcommand options of the public-dataset converters that store a re-origined rig frame
+    (``converter_utils.PublicConverterConfig``): ``--rig-origin``, ``--rig-origin-offset-m``, ``--vehicle-bbox``."""
+    f = click.option(
+        "--vehicle-bbox",
+        type=click.Choice(["none", "dataset"]),
+        default="none",
+        show_default=True,
+        help="Write the NCore 'vehicle-bbox' sequence meta from the verified vehicle entry of rig_origin.json",
+    )(f)
+    f = click.option(
+        "--rig-origin-offset-m",
+        type=float,
+        nargs=3,
+        default=None,
+        help="Explicit rig origin X Y Z [m] in the source rig frame (overrides rig_origin.json)",
+    )(f)
+    f = click.option(
+        "--rig-origin",
+        type=click.Choice(["dataset", "source"]),
+        default="dataset",
+        show_default=True,
+        help="Stored rig frame: 'dataset' moves the origin onto the road (rig_origin.json), 'source' keeps the "
+        "dataset's own rig frame",
+    )(f)
+    return f

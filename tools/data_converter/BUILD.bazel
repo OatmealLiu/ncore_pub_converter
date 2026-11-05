@@ -40,6 +40,11 @@ py_library(
     srcs = [
         "converter_utils.py",
     ],
+    # git provenance stamp written by the ORD sync script (gitignored, optional)
+    data = glob(
+        ["BUILD_PROVENANCE*.json"],
+        allow_empty = True,
+    ),
     deps = [
         "//ncore:pylib",
         requirement("numpy"),
@@ -70,6 +75,7 @@ py_library(
         "validate_sequence.py",
     ],
     deps = [
+        ":pylib_converter_utils",
         "//ncore:pylib",
         requirement("click"),
         requirement("numpy"),
@@ -92,6 +98,7 @@ pytest_test(
     args = ["--import-mode=importlib"],
     python_versions = ["3.11"],
     deps = [
+        ":pylib_converter_utils",
         ":pylib_validate_sequence",
         "//ncore:pylib",
         requirement("numpy"),
@@ -99,14 +106,84 @@ pytest_test(
     ],
 )
 
+# Road height in the stored rig frame of converted sequences (rig origin offsets)
+py_binary(
+    name = "measure_rig_origin",
+    srcs = ["measure_rig_origin.py"],
+    main = "measure_rig_origin.py",
+    deps = [
+        ":pylib_converter_utils",
+        ":pylib_validate_sequence",
+        "//ncore:pylib",
+        requirement("click"),
+        requirement("numpy"),
+        requirement("universal_pathlib"),
+    ],
+)
+
+# Old vs new conversion of a sequence, compared in world_global (rig re-origin acceptance)
+py_library(
+    name = "pylib_compare_sequences",
+    srcs = ["compare_sequences.py"],
+    deps = [
+        ":pylib_converter_utils",
+        ":pylib_validate_sequence",
+        "//ncore:pylib",
+        requirement("click"),
+        requirement("numpy"),
+        requirement("pillow"),
+        requirement("scipy"),
+        requirement("universal_pathlib"),
+    ],
+)
+
+py_binary(
+    name = "compare_sequences",
+    srcs = ["compare_sequences.py"],
+    main = "compare_sequences.py",
+    deps = [":pylib_compare_sequences"],
+)
+
+pytest_test(
+    name = "pytest_compare_sequences",
+    srcs = ["compare_sequences_test.py"],
+    args = ["--import-mode=importlib"],
+    python_versions = ["3.11"],
+    deps = [
+        ":pylib_compare_sequences",
+        ":pylib_converter_utils",
+        "//ncore:pylib",
+        requirement("numpy"),
+        requirement("pillow"),
+        requirement("universal_pathlib"),
+    ],
+)
+
+# Shared checks of the per-dataset converter integration tests (rig origin on the road, metadata, invariance)
+py_library(
+    name = "pylib_converter_test_utils",
+    testonly = True,
+    srcs = ["converter_test_utils.py"],
+    deps = [
+        ":pylib_compare_sequences",
+        ":pylib_converter_utils",
+        ":pylib_validate_sequence",
+        "//ncore:pylib",
+        requirement("numpy"),
+        requirement("universal_pathlib"),
+    ],
+)
+
 # End-to-end smoke test: convert one known sequence per dataset, then validate it
 py_binary(
     name = "smoke_test",
     srcs = ["smoke_test.py"],
+    data = ["//tools/data_converter/truckdrive:convert_args_ncorev2.txt"],
     main = "smoke_test.py",
     deps = [
         ":pylib_cli",
         ":pylib_validate_sequence",
+        "//ncore:pylib",
         "//tools/data_converter/aimotive:pylib",
         "//tools/data_converter/argoverse2:pylib",
         "//tools/data_converter/cadc:pylib",

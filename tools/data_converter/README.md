@@ -95,6 +95,21 @@ The library includes constants and a factory for the Velodyne HDL-32E:
 bazel test //tools/data_converter:pytest_structured_lidar_model_3_11
 ```
 
+## Rig Origin and Conversion Metadata
+
+The PandaSet, CADC, Argoverse 2, KITTI-360 and TruckDrive converters place the stored `rig` frame on the road
+below the vehicle (x forward, y left, z up, z = 0 on the road): the source rig frame is moved by a pure
+translation, recorded in each dataset's `rig_origin.json` (a measured dataset constant; for TruckDrive the road
+below the TF `base_link` of each scene). `RigOriginPosesWriter` (`converter_utils.py`) re-expresses the sensor
+extrinsics, the trajectory and the `world -> world_global` anchor, and `rig` / `world` cuboids follow, so every
+sensor and box pose in `world_global` is unchanged. `--rig-origin source` keeps the source frame.
+
+These converters also write, in the sequence meta data, `converter` (name, version, git commit / dirty state /
+diff hash, options; from git, or from `BUILD_PROVENANCE.json` in a checkout without `.git`), `rig_origin`
+(`T_rig_source`, `offset_m`, source frame, definition), `static_classes` and, where the sequence is trimmed to its
+labels, `label_window`; per camera `frame_accounting` (`kept + duplicates + lost == in_window` source frames, with
+the reasons) and per lidar `per_point_time` (`measured`, `assumed`, `snapshot`, ... with a note).
+
 ## Post-Conversion Validation
 
 `validate_sequence.py` checks converted NCore V4 sequences independently of the source dataset. It opens each
@@ -107,8 +122,25 @@ sequence through `SequenceLoaderV4` (the consumer-facing API) and reports PASS /
   [0, 1], structured-model elements in bounds; cuboids with existing reference frames, timestamps inside the
   interval and positive dimensions.
 - **Geometry**: cuboids near the rig contain lidar points (all lidars combined, 0.5 m box margin; datasets
-  annotate occluded objects, so a share above 40% passes and only a share below 15% fails), and lidar points
-  project into the cameras.
+  annotate occluded objects, so a share above 40% passes and only a share below 15% fails; the recording
+  vehicle's own `ego_*` boxes are not judged), and lidar points project into the cameras. Camera masks decode to
+  the camera resolution, in mode `L` (0 / 255) or `1`.
+- **Rig origin** (`rig_road_height`): a road plane fitted to the ground returns 4-15 m around the rig in 12 frames
+  (capture-time points of all lidars) must pass through the rig origin: |z| above 0.15 m warns, above 0.25 m fails
+  (with a plane in at least 5 frames); a road tilted more than 2.5 deg against rig z warns.
+- **Frames**: `camera_frames:<id>` checks the camera's `frame_accounting` against the store and fails when less
+  than 95 % of the distinct in-window source frames were kept (warns on any loss, and when more than 5 % of the
+  source frames are copies); `lidar_timing:<id>` compares the per-ray time spread with the declared
+  `per_point_time` (constant per-ray times warn unless declared `snapshot`).
+- **Labels**: `static_object_drift` (tracks of the declared `static_classes`, else sign / cone / pole ... class
+  names, must stay in place in the world: a median drift above 1 m over at least 5 tracks fails; the same numbers
+  for the boxes within 60 m of the rig are reported alongside);
+  `cuboid_floor_vs_road` (the floors of vehicle boxes within 20 m sit on the road under them: within 0.15 m
+  passes, beyond 0.30 m fails); `label_coverage` (a sequence trimmed to its labels, `label_window`, is labelled
+  from start to end without gaps); track ids, box dimensions and heading against motion.
+- **Metadata** (`metadata`): the converter provenance and `rig_origin` are present and consistent.
+  `--require-metadata` turns missing provenance, `rig_origin`, `frame_accounting` or `per_point_time` into FAIL;
+  the 2.0 conversions are validated with it.
 
 ```bash
 # PATHS are sequence meta JSONs and/or output folders containing <seq>/<seq>.json
@@ -119,20 +151,45 @@ bazel run //tools/data_converter:validate_sequence -- /path/to/output/pandaset \
 `--overlay-dir` writes one lidar-to-camera overlay per camera for a quick visual review. The process exits
 non-zero if any check fails.
 
+## Rig Origin Measurement and Conversion Comparison
+
+`measure_rig_origin.py` measures the road height in the stored rig frame of converted sequences (the same road
+plane as `rig_road_height`), per sequence, per group (a sequence meta key such as `truckdrive_batch`) and
+overall, and applies the dataset-constant rule (n >= 10, IQR <= 0.04 m, within 0.05 m of `--nominal-m`). Run on
+conversions in the source rig frame, its median is the offset of `rig_origin.json`; with `--anchor-xy-json` it
+measures the height of an anchor point (TruckDrive's `base_link`) above the road.
+
+```bash
+bazel run //tools/data_converter:measure_rig_origin -- /path/to/old/pandaset --json-out road.json [--nominal-m 0.33]
+```
+
+`compare_sequences.py` compares two conversions of one sequence (e.g. before and after the re-origin): sensor
+and cuboid poses in `world_global`, sampled lidar and camera data, the offset implied by the extrinsics against
+the recorded `rig_origin`, sensor ids and camera timestamps (`--partial` for a new sequence that covers part of
+the old one, such as a KITTI-360 segment). It exits 1 above `--tol-m` / `--tol-deg` or on any data difference.
+
+```bash
+bazel run //tools/data_converter:compare_sequences -- OLD/seq/seq.json NEW/seq/seq.json [--frames 10]
+```
+
 ## Smoke Test
 
-`smoke_test.py` converts one known sequence per dataset (PandaSet, aiMotive, Lyft, ONCE, KITTI-360 (60 frames),
-TruckDrive, CADC, Argoverse 2) and validates the result. `--data-root` follows the raw-dataset layout
+`smoke_test.py` converts one known sequence per dataset (PandaSet, aiMotive, Lyft, ONCE, KITTI-360 (a 60-frame
+segment), TruckDrive, CADC, Argoverse 2) and validates the result. `--data-root` follows the raw-dataset layout
 (`<root>/pandaset/001`, `<root>/kitti360/KITTI-360`, `<root>/TruckDrive/TruckDrive`, `<root>/cadc/cadcd`, `<root>/argoverse/sensor`, ...),
 which is shared by the full raw copies and by small local copies of the same sequences; datasets without an
-input folder are skipped.
+input folder are skipped. The re-origined datasets are validated with `--require-metadata`. Further cases:
+`pandaset_054` (sparse cameras), `cadc_raw10hz` (the 10 Hz raw streams; skipped without the raw release),
+`truckdrive` (a 15-camera scene with the 2.0 arguments, which must have exactly 18 sensors) and
+`truckdrive_skip` (a scene with a camera without frames, which must be skipped with a done marker).
 
 ```bash
 bazel run //tools/data_converter:smoke_test -- \
     --data-root /path/to/raw --output-dir /path/to/smoke_tests [--dataset pandaset ...] [--overlay-dir DIR]
 ```
 
-Unit tests of both tools run without data:
+Unit tests of the validator and the shared converter helpers run without data (`compare_sequences` is exercised
+by each re-origined dataset's `test_pose_invariance_to_rig_origin`):
 
 ```bash
 bazel test //tools/data_converter:pytest_validate_sequence_3_11 //tools/data_converter:pytest_converter_utils_3_11

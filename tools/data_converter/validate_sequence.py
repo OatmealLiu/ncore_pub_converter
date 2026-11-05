@@ -22,7 +22,10 @@ Opens a converted sequence through :class:`SequenceLoaderV4` (the consumer-facin
   decodable images matching the camera resolution, unit-norm lidar / radar rays, per-ray timestamps
   inside their frame, distances / intensities in range, structured-model elements within bounds,
   well-formed cuboids whose reference frames exist in the pose graph;
-- geometric consistency: near cuboids contain lidar points, and lidar points project into the cameras.
+- geometric consistency: near cuboids contain lidar points, and lidar points project into the cameras;
+- conventions and provenance: the road lies at the rig origin (NCore rig on the nominal ground), camera frames are
+  accounted for (``frame_accounting``), per-ray LiDAR times vary within a sweep unless declared a snapshot, static
+  objects stay in place, vehicle box floors sit on the road, and the converter / rig origin metadata are present.
 
 Every check yields PASS / WARN / FAIL; the process exits non-zero if any check FAILs. Optional overlay
 images (lidar projected into one frame of every camera) support a quick visual review.
@@ -35,7 +38,7 @@ import logging
 
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import click
 import numpy as np
@@ -45,7 +48,13 @@ from upath import UPath
 from ncore.impl.common.transformations import HalfClosedInterval, is_within_3d_bboxes, transform_bbox
 from ncore.impl.data.types import CuboidTrackObservation, RowOffsetStructuredSpinningLidarModelParameters
 from ncore.impl.data.v4.compat import SequenceLoaderV4
-from ncore.impl.data.v4.components import CuboidsComponent, SequenceComponentGroupsReader
+from ncore.impl.data.v4.components import (
+    CameraSensorComponent,
+    CuboidsComponent,
+    LidarSensorComponent,
+    SequenceComponentGroupsReader,
+)
+from tools.data_converter.converter_utils import FRAME_DROP_REASONS, PER_POINT_TIME_KINDS
 
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
@@ -75,6 +84,64 @@ HEADING_FAIL_DEG = 35.0
 # Class-name keywords used for size plausibility (length along the heading exceeds the width for vehicles)
 VEHICLE_KEYWORDS = ("car", "truck", "bus", "vehicle", "van", "pickup", "trailer", "caravan")
 PERSON_KEYWORDS = ("pedestrian", "person")
+# Road plane in the rig frame (rig origin on the road): ground returns 4-15 m around the rig, lowest return per
+# 0.5 m cell, densest 0.05 m height bin, RANSAC plane over the cells within 0.5 m of it
+ROAD_RING_M = (4.0, 15.0)
+ROAD_CELL_M = 0.5
+ROAD_MODE_BIN_M = 0.05
+ROAD_MODE_WINDOW_M = 0.5
+ROAD_RANSAC_ITERATIONS = 200
+ROAD_INLIER_M = 0.08
+ROAD_MIN_CELLS = 30
+ROAD_SECTOR_MIN_INLIERS = 5
+ROAD_MIN_SECTORS = 3
+ROAD_MAX_TILT_DEG = 8.0
+ROAD_SENSOR_CLEARANCE_M = 0.3  # ground returns lie at least this far below the lowest LiDAR
+ROAD_FUSE_WINDOW_US = 50_000  # LiDAR frames fused with the reference frame
+ROAD_MOVING_SPEED_M_S = 1.0
+ROAD_Z_WARN_M = 0.15
+ROAD_Z_FAIL_M = 0.25
+ROAD_TILT_WARN_DEG = 2.5
+ROAD_FRAMES = 12
+ROAD_MIN_PLANE_FRAMES = 3
+ROAD_FAIL_MIN_FRAMES = 5
+# Camera frame accounting: FAIL below this share of the distinct in-window frames kept, WARN above this share of copies
+CAMERA_FRAMES_FAIL_SHARE = 0.95
+CAMERA_FRAMES_SPARSE_SHARE = 0.05
+CAMERA_FRAMES_HEURISTIC_WARN = 0.10
+# Per-ray LiDAR times: "constant" when all frames sampled with enough rays have a zero spread in this share of frames
+LIDAR_TIMING_MIN_RAYS = 100
+LIDAR_TIMING_CONSTANT_SHARE = 0.8
+# Static objects (signs, cones, ...) must stay in place in the world
+STATIC_CLASS_KEYWORDS = (
+    "sign",
+    "cone",
+    "pole",
+    "bollard",
+    "barrier",
+    "barrel",
+    "pylon",
+    "lamp",
+    "traffic_light",
+    "hydrant",
+    "delineator",
+    "trash_bin",
+    "obstruction",
+)
+STATIC_MIN_OBSERVATIONS = 3
+STATIC_DRIFT_FAIL_MEDIAN_M = 1.0
+STATIC_DRIFT_FAIL_MIN_TRACKS = 5
+STATIC_DRIFT_WARN_M = 0.5
+STATIC_DRIFT_WARN_MIN_TRACKS = 2
+STATIC_DRIFT_WARN_SHARE = 0.10
+STATIC_DRIFT_WARN_MAX_M = 1.5
+# Also reported (not judged): the drift of observations within this range of the rig (far boxes carry label noise)
+STATIC_NEAR_RANGE_M = 60.0
+# Vehicle box floors against the road plane under them (a cuboid left in an old rig frame sits off the road)
+FLOOR_NEAR_RANGE_M = 20.0
+FLOOR_MIN_BOXES = 10
+FLOOR_PASS_M = 0.15
+FLOOR_WARN_M = 0.30
 # Box corner sign pattern and the 12 edges between corners differing in one coordinate
 _CORNER_SIGNS = np.array([[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)])
 _BOX_EDGES = [
@@ -90,6 +157,23 @@ class CheckResult:
     status: str
     message: str
     metrics: Dict = field(default_factory=dict)
+
+
+def _json_list(value: object) -> List[str]:
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def _mask_problems(masks: Dict[str, Any], resolution: Tuple[int, ...]) -> List[str]:
+    """Each camera mask decodes to the camera resolution, in mode ``L`` (values 0 / 255) or ``1``"""
+    problems = []
+    for name, image in sorted(masks.items()):
+        if tuple(image.size) != tuple(resolution):
+            problems.append(f"mask {name} is {image.size}, intrinsics say {resolution}")
+        elif image.mode not in ("L", "1"):
+            problems.append(f"mask {name} has mode {image.mode}")
+        elif image.mode == "L" and not set(np.unique(np.asarray(image)).tolist()) <= {0, 255}:
+            problems.append(f"mask {name} has values other than 0 / 255")
+    return problems
 
 
 @dataclass
@@ -139,6 +223,463 @@ def _rotation_error(T: np.ndarray) -> float:
     return float(max(ortho, det))
 
 
+@dataclass(frozen=True)
+class RoadPlane:
+    """Road plane fitted to one (fused) LiDAR frame in the rig frame"""
+
+    z_at_origin_m: float
+    pitch_deg: Optional[float]  # None for a level fit (too little coverage for a plane)
+    roll_deg: Optional[float]
+    inlier_cells: int
+    sectors: int
+    rms_m: float
+
+
+def _sectors(xy: np.ndarray) -> int:
+    """Number of 45 deg azimuth sectors holding at least ROAD_SECTOR_MIN_INLIERS cells"""
+    if not len(xy):
+        return 0
+    sector = np.floor((np.arctan2(xy[:, 1], xy[:, 0]) + np.pi) / (np.pi / 4)).astype(np.int64) % 8
+    return int((np.bincount(sector, minlength=8) >= ROAD_SECTOR_MIN_INLIERS).sum())
+
+
+def estimate_road_plane(
+    points_rig: np.ndarray, sensor_min_z_m: float, rng: Optional[np.random.Generator] = None
+) -> Optional[RoadPlane]:
+    """Road plane of rig-frame LiDAR points: lowest return per 0.5 m cell in the 4-15 m ring (below the LiDARs),
+    cells within 0.5 m of the densest height, RANSAC + least squares. Falls back to a level fit (median height near
+    the mode, no tilt) with fewer than 3 covered sectors or a plane tilted more than 8 deg; None without ground."""
+    p = np.asarray(points_rig, dtype=np.float64).reshape(-1, 3)
+    r = np.hypot(p[:, 0], p[:, 1])
+    p = p[(r >= ROAD_RING_M[0]) & (r <= ROAD_RING_M[1]) & (p[:, 2] <= sensor_min_z_m - ROAD_SENSOR_CLEARANCE_M)]
+    if len(p) < ROAD_MIN_CELLS:
+        return None
+    cell = np.floor(p[:, :2] / ROAD_CELL_M).astype(np.int64)
+    order = np.lexsort((p[:, 2], cell[:, 1], cell[:, 0]))
+    cell, p = cell[order], p[order]
+    first = np.concatenate([[True], np.any(np.diff(cell, axis=0) != 0, axis=1)])
+    cells = p[first]  # lowest return per cell
+    if len(cells) < ROAD_MIN_CELLS:
+        return None
+    bins = np.floor(cells[:, 2] / ROAD_MODE_BIN_M).astype(np.int64)
+    values, counts = np.unique(bins, return_counts=True)
+    z_mode = (values[np.argmax(counts)] + 0.5) * ROAD_MODE_BIN_M
+    cand = cells[np.abs(cells[:, 2] - z_mode) <= ROAD_MODE_WINDOW_M]
+
+    def level_fit() -> RoadPlane:
+        near = cells[np.abs(cells[:, 2] - z_mode) <= ROAD_INLIER_M]
+        z = float(np.median(near[:, 2]))
+        return RoadPlane(z, None, None, len(near), _sectors(near[:, :2]), float(np.std(near[:, 2] - z)))
+
+    rng = rng if rng is not None else np.random.default_rng(0)
+    best: Optional[np.ndarray] = None
+    if len(cand) >= 3:
+        for _ in range(ROAD_RANSAC_ITERATIONS):
+            a, b, c = cand[rng.choice(len(cand), 3, replace=False)]
+            n = np.cross(b - a, c - a)
+            norm = np.linalg.norm(n)
+            if norm < 1e-9:
+                continue
+            inliers = np.abs((cand - a) @ (n / norm)) <= ROAD_INLIER_M
+            if best is None or inliers.sum() > best.sum():
+                best = inliers
+    if best is None or best.sum() < 3:
+        return level_fit()
+    inliers = best
+    coef = np.zeros(3)
+    for _ in range(2):  # least squares z = a x + b y + c on the inliers, twice
+        A = np.c_[cand[inliers, 0], cand[inliers, 1], np.ones(int(inliers.sum()))]
+        coef = np.linalg.lstsq(A, cand[inliers, 2], rcond=None)[0]
+        residual = np.abs(cand[:, 0] * coef[0] + cand[:, 1] * coef[1] + coef[2] - cand[:, 2])
+        if (residual <= ROAD_INLIER_M).sum() < 3:
+            break
+        inliers = residual <= ROAD_INLIER_M
+    tilt_deg = float(np.degrees(np.arccos(1.0 / np.sqrt(1.0 + coef[0] ** 2 + coef[1] ** 2))))
+    sectors = _sectors(cand[inliers, :2])
+    if sectors < ROAD_MIN_SECTORS or tilt_deg > ROAD_MAX_TILT_DEG:
+        return level_fit()
+    residual = cand[inliers, 0] * coef[0] + cand[inliers, 1] * coef[1] + coef[2] - cand[inliers, 2]
+    return RoadPlane(
+        float(coef[2]),
+        float(np.degrees(np.arctan(coef[0]))),
+        float(np.degrees(np.arctan(coef[1]))),
+        int(inliers.sum()),
+        sectors,
+        float(np.sqrt(np.mean(residual**2))),
+    )
+
+
+@dataclass
+class RoadHeight:
+    """Road height at the rig origin over the sampled frames of a sequence"""
+
+    road_z_m: Optional[float] = None
+    road_z_p10_m: Optional[float] = None
+    road_z_p90_m: Optional[float] = None
+    frames: int = 0
+    frames_with_plane: int = 0
+    sectors_median: float = 0.0
+    pitch_deg: Optional[float] = None
+    roll_deg: Optional[float] = None
+    moving_frames: int = 0
+    lidars: List[str] = field(default_factory=list)
+    planes: List[RoadPlane] = field(default_factory=list)  # per fitted frame
+
+    def road_z_at(self, x_m: float, y_m: float) -> Optional[float]:
+        """Median over the fitted frames of the road height under the rig-frame point (x, y)"""
+        z = [
+            p.z_at_origin_m
+            + (
+                np.tan(np.radians(p.pitch_deg)) * x_m + np.tan(np.radians(p.roll_deg)) * y_m
+                if p.pitch_deg is not None and p.roll_deg is not None
+                else 0.0
+            )
+            for p in self.planes
+        ]
+        return float(np.median(z)) if z else None
+
+
+def _rig_speeds(loader: SequenceLoaderV4, times_us: np.ndarray, half_window_us: int = 250_000) -> np.ndarray:
+    """Rig speed [m/s] at the given times over +-half_window (clamped to the trajectory)"""
+    edge = loader.pose_graph.get_edge("rig", "world")
+    if edge is None or edge.timestamps_us is None:
+        return np.zeros(len(times_us))
+    lo, hi = int(edge.timestamps_us[0]), int(edge.timestamps_us[-1])
+    t0 = np.clip(times_us.astype(np.int64) - half_window_us, lo, hi)
+    t1 = np.clip(times_us.astype(np.int64) + half_window_us, lo, hi)
+    p0 = np.asarray(loader.pose_graph.evaluate_poses("rig", "world", t0.astype(np.uint64))).reshape(-1, 4, 4)[:, :3, 3]
+    p1 = np.asarray(loader.pose_graph.evaluate_poses("rig", "world", t1.astype(np.uint64))).reshape(-1, 4, 4)[:, :3, 3]
+    return np.linalg.norm(p1 - p0, axis=1) / np.maximum((t1 - t0) / 1e6, 1e-6)
+
+
+def measure_road_height(
+    loader: SequenceLoaderV4, frames: int = ROAD_FRAMES, lidar_prefix: Optional[str] = None
+) -> RoadHeight:
+    """Road height at the rig origin: per sampled frame, every LiDAR's frame within 50 ms of the reference LiDAR's
+    (capture-time points, moved to the rig with their extrinsic) is fused and a road plane fitted; median over frames.
+    Frames are sampled evenly from the moving ones (rig > 1 m/s) when at least 5 exist, else from all.
+    ``lidar_prefix`` restricts the fit to the LiDARs whose id starts with it."""
+    lidars = [
+        lid
+        for lid in loader.lidar_ids
+        if (lidar_prefix is None or lid.startswith(lidar_prefix)) and loader.get_lidar_sensor(lid).frames_count
+    ]
+    result = RoadHeight(lidars=lidars)
+    if not lidars:
+        return result
+    sensors = {lid: loader.get_lidar_sensor(lid) for lid in lidars}
+    ref = max(lidars, key=lambda lid: sensors[lid].frames_count)
+    ends = {lid: sensors[lid].frames_timestamps_us[:, 1].astype(np.int64) for lid in lidars}
+    T_sensor_rig = {
+        lid: np.asarray(
+            loader.pose_graph.evaluate_poses(lid, "rig", np.array(int(ends[lid][0]), dtype=np.uint64)), dtype=np.float64
+        ).reshape(4, 4)
+        for lid in lidars
+    }
+    moving = np.flatnonzero(_rig_speeds(loader, ends[ref]) > ROAD_MOVING_SPEED_M_S)
+    result.moving_frames = len(moving)
+    candidates = moving if len(moving) >= 5 else np.arange(len(ends[ref]))
+    picked = candidates[_sample_indices(len(candidates), frames)]
+    planes: List[RoadPlane] = []
+    for i in picked:
+        t_ref = int(ends[ref][i])
+        xyz, sensor_z = [], []
+        for lid in lidars:
+            j = int(np.argmin(np.abs(ends[lid] - t_ref)))
+            if abs(int(ends[lid][j]) - t_ref) > ROAD_FUSE_WINDOW_US:
+                continue
+            pc = sensors[lid].get_frame_point_cloud(j, motion_compensation=False, with_start_points=False)
+            T = T_sensor_rig[lid]
+            xyz.append(np.asarray(pc.xyz_m_end, dtype=np.float64) @ T[:3, :3].T + T[:3, 3])
+            sensor_z.append(float(T[2, 3]))
+        plane = estimate_road_plane(np.concatenate(xyz), min(sensor_z), np.random.default_rng(0)) if xyz else None
+        if plane is not None:
+            planes.append(plane)
+    result.frames = len(picked)
+    result.frames_with_plane = len(planes)
+    result.planes = planes
+    if planes:
+        z = np.array([p.z_at_origin_m for p in planes])
+        result.road_z_m = float(np.median(z))
+        result.road_z_p10_m, result.road_z_p90_m = (float(v) for v in np.percentile(z, [10, 90]))
+        result.sectors_median = float(np.median([p.sectors for p in planes]))
+        full = [p for p in planes if p.pitch_deg is not None]
+        if full:
+            result.pitch_deg = float(np.median([p.pitch_deg for p in full]))
+            result.roll_deg = float(np.median([p.roll_deg for p in full]))
+    return result
+
+
+def _judge_road_height(rh: RoadHeight, warn_m: float, fail_m: float) -> Tuple[str, str]:
+    """Status and message of the rig_road_height check"""
+    if not rh.lidars or rh.frames_with_plane < ROAD_MIN_PLANE_FRAMES or rh.road_z_m is None:
+        return WARN, f"insufficient ground returns ({rh.frames_with_plane} of {rh.frames} frames with a road plane)"
+    z = rh.road_z_m
+    msg = (
+        f"road at z {z:+.3f} m (p10 {rh.road_z_p10_m:+.3f}, p90 {rh.road_z_p90_m:+.3f}) in the rig frame, "
+        f"{rh.frames_with_plane}/{rh.frames} frames, median {rh.sectors_median:.0f} sectors, LiDARs {len(rh.lidars)}"
+    )
+    if abs(z) <= warn_m:
+        status = PASS
+    elif abs(z) <= fail_m:
+        status = WARN
+        msg += f"; |z| above {warn_m} m"
+    elif rh.frames_with_plane >= ROAD_FAIL_MIN_FRAMES and rh.sectors_median >= ROAD_MIN_SECTORS:
+        status = FAIL
+        msg += f"; |z| above {fail_m} m: the rig origin is not on the road"
+    else:
+        status = WARN
+        msg += f"; |z| above {fail_m} m but low coverage"
+    tilt = max(abs(rh.pitch_deg or 0.0), abs(rh.roll_deg or 0.0))
+    if rh.pitch_deg is not None:
+        msg += f"; road pitch {rh.pitch_deg:+.2f} deg, roll {rh.roll_deg:+.2f} deg"
+    if tilt > ROAD_TILT_WARN_DEG:
+        status = WARN if status == PASS else status
+        msg += "; rig z not normal to the road"
+    if rh.moving_frames < 5:
+        msg += "; stationary"
+    return status, msg
+
+
+def _classify_dropped(dropped: Mapping[str, Any]) -> Tuple[int, int]:
+    """(duplicates, lost) of a frame_accounting ``dropped`` block (unknown reasons count as lost)"""
+    duplicates = sum(int(n) for r, n in dropped.items() if FRAME_DROP_REASONS.get(r) == "duplicate")
+    lost = sum(int(n) for r, n in dropped.items() if FRAME_DROP_REASONS.get(r, "lost") == "lost")
+    return duplicates, lost
+
+
+def _judge_camera_frames(
+    accounting: Optional[Mapping[str, Any]], kept_store: int, frame_ends_us: np.ndarray, require_metadata: bool
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Status, message and metrics of a camera_frames check from the component's frame_accounting meta"""
+    if accounting:
+        kept = int(accounting["kept"])
+        in_window = int(accounting["in_window"])
+        dropped = dict(accounting.get("dropped") or {})
+        if "duplicates" in accounting and "lost" in accounting:
+            duplicates, lost = int(accounting["duplicates"]), int(accounting["lost"])
+        else:
+            duplicates, lost = _classify_dropped(dropped)
+        metrics: Dict[str, Any] = dict(
+            source_frames=int(accounting.get("source_frames", in_window)),
+            in_window=in_window,
+            kept=kept,
+            duplicates=duplicates,
+            lost=lost,
+        )
+        if kept != kept_store:
+            return FAIL, f"frame_accounting says {kept} kept frames, the store has {kept_store}", metrics
+        distinct = in_window - duplicates
+        if distinct <= 0:
+            return FAIL, "no frames in the window", metrics
+        share = kept / distinct
+        metrics["share"] = share
+        msg = f"{kept} of {in_window} in-window frames kept ({duplicates} copies, {lost} lost)"
+        lost_reasons = {r: n for r, n in dropped.items() if n and FRAME_DROP_REASONS.get(r, "lost") == "lost"}
+        status = PASS
+        if share < CAMERA_FRAMES_FAIL_SHARE:
+            status = FAIL
+            msg += f"; lost {lost} of {distinct} distinct frames {lost_reasons}"
+        elif share < 1.0:
+            status = WARN
+            msg += f"; lost {lost} distinct frames {lost_reasons}"
+        if duplicates > CAMERA_FRAMES_SPARSE_SHARE * in_window:
+            status = FAIL if status == FAIL else WARN
+            msg += f"; sparse source: {duplicates} of {in_window} frames are copies"
+        return status, msg, metrics
+    # no metadata: frame spacing heuristic (it cannot tell copies from losses)
+    ends = np.asarray(frame_ends_us, dtype=np.int64)
+    implied_missing = 0
+    if len(ends) > 2:
+        dt = np.diff(ends)
+        m = float(np.median(dt))
+        if m > 0:
+            implied_missing = int(np.maximum(np.round(dt / m) - 1, 0).sum())
+    miss = implied_missing / max(len(ends) + implied_missing, 1)
+    metrics = dict(kept=len(ends), implied_missing=implied_missing)
+    if require_metadata:
+        return FAIL, "no frame_accounting metadata", metrics
+    if miss > CAMERA_FRAMES_HEURISTIC_WARN:
+        return WARN, f"no frame_accounting; about {implied_missing} frames missing (spacing)", metrics
+    return PASS, f"no frame_accounting; regular spacing ({implied_missing} implied missing)", metrics
+
+
+def _judge_lidar_timing(
+    spreads_us: Sequence[int], windows_us: Sequence[int], per_point_time: Optional[str], require_metadata: bool
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Status, message and metrics of a lidar_timing check"""
+    kind = (per_point_time or "unknown").split(":")[0].strip()
+    metrics: Dict[str, Any] = dict(
+        spread_ms_median=float(np.median(spreads_us)) / 1e3 if len(spreads_us) else None,
+        window_ms_median=float(np.median(windows_us)) / 1e3 if len(windows_us) else None,
+        constant_frames=int(sum(1 for s in spreads_us if s == 0)),
+        per_point_time=per_point_time,
+    )
+    if per_point_time is None and require_metadata:
+        return FAIL, "no per_point_time metadata", metrics
+    if per_point_time is not None and kind not in PER_POINT_TIME_KINDS:
+        return FAIL, f"per_point_time {per_point_time!r} does not start with one of {PER_POINT_TIME_KINDS}", metrics
+    if not len(spreads_us):
+        return WARN, "no frame with enough rays to judge", metrics
+    constant = metrics["constant_frames"] >= LIDAR_TIMING_CONSTANT_SHARE * len(spreads_us)
+    msg = f"per-ray time spread median {metrics['spread_ms_median']:.1f} ms of a {metrics['window_ms_median']:.1f} ms window"
+    msg += f" ({per_point_time or 'per_point_time not declared'})"
+    if constant and kind == "snapshot":
+        return PASS, msg + "; declared snapshot", metrics
+    if constant:
+        return WARN, msg + "; per-ray timestamps constant: motion compensation is a no-op", metrics
+    return PASS, msg, metrics
+
+
+def _static_classes(observations: Sequence[CuboidTrackObservation], declared: Optional[Sequence[str]]) -> set:
+    if declared:
+        return set(declared)
+    classes = {o.class_id for o in observations}
+    return {
+        c
+        for c in classes
+        if any(k in c.lower() for k in STATIC_CLASS_KEYWORDS) and not any(k in c.lower() for k in VEHICLE_KEYWORDS)
+    }
+
+
+def _judge_static_drift(
+    observations: Sequence[CuboidTrackObservation],
+    T_world_box: np.ndarray,
+    static_classes: Optional[Sequence[str]],
+    ego_speed_median_m_s: float,
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Status, message and metrics of the static_object_drift check: per static track (>= 3 distinct timestamps) the
+    largest world XY distance of an observation from the track's median position"""
+    classes = _static_classes(observations, static_classes)
+    tracks: Dict[str, List[int]] = defaultdict(list)
+    for i, o in enumerate(observations):
+        if o.class_id in classes:
+            tracks[o.track_id].append(i)
+    drift: Dict[str, float] = {}
+    per_class: Dict[str, List[float]] = defaultdict(list)
+    for track, idx in tracks.items():
+        if len({observations[i].timestamp_us for i in idx}) < STATIC_MIN_OBSERVATIONS:
+            continue
+        xy = T_world_box[idx, :2, 3]
+        d = float(np.max(np.linalg.norm(xy - np.median(xy, axis=0), axis=1)))
+        drift[track] = d
+        per_class[observations[idx[0]].class_id].append(d)
+    if not drift:
+        return PASS, "no static tracks", dict(tracks=0)
+    d = np.array(list(drift.values()))
+    median = float(np.median(d))
+    over_0p5, over_1p5 = int((d > STATIC_DRIFT_WARN_M).sum()), int((d > STATIC_DRIFT_WARN_MAX_M).sum())
+    jitter_ms = 1e3 * median / ego_speed_median_m_s if ego_speed_median_m_s > 0.5 else None
+    metrics = dict(
+        tracks=len(d),
+        median_m=median,
+        p90_m=float(np.percentile(d, 90)),
+        max_m=float(d.max()),
+        over_0p5=over_0p5,
+        over_1p5=over_1p5,
+        implied_jitter_ms=jitter_ms,
+    )
+    detail = ", ".join(
+        f"{c} {len(v)} tracks median {np.median(v):.2f} / p90 {np.percentile(v, 90):.2f} / max {max(v):.2f} m"
+        for c, v in sorted(per_class.items())
+    )
+    msg = f"static tracks: {detail}" + (f"; implied timing jitter {jitter_ms:.0f} ms" if jitter_ms is not None else "")
+    if len(d) >= STATIC_DRIFT_FAIL_MIN_TRACKS and median > STATIC_DRIFT_FAIL_MEDIAN_M:
+        return FAIL, msg + f"; median drift above {STATIC_DRIFT_FAIL_MEDIAN_M} m", metrics
+    if (over_0p5 >= STATIC_DRIFT_WARN_MIN_TRACKS and over_0p5 > STATIC_DRIFT_WARN_SHARE * len(d)) or over_1p5 > 0:
+        return (
+            WARN,
+            msg + f"; {over_0p5} tracks drift > {STATIC_DRIFT_WARN_M} m, {over_1p5} > {STATIC_DRIFT_WARN_MAX_M} m",
+            metrics,
+        )
+    return PASS, msg, metrics
+
+
+def _judge_track_time(observations: Sequence[CuboidTrackObservation]) -> Tuple[str, str]:
+    """Status and message of the cuboid_track_time check: in the order the converter stored them, every track's
+    timestamps strictly increase (a box stamped at or before its predecessor, e.g. from a repeated sweep, makes the
+    track jump backwards in time)"""
+    last: Dict[str, int] = {}
+    bad: Dict[str, Tuple[int, int]] = {}
+    for o in observations:
+        t = int(o.timestamp_us)
+        if o.track_id in last and t <= last[o.track_id] and o.track_id not in bad:
+            bad[o.track_id] = (last[o.track_id], t)
+        last[o.track_id] = t
+    msg = f"{len(last)} tracks; {len(bad)} with a timestamp at or before its predecessor"
+    if bad:
+        track, (a, b) = next(iter(bad.items()))
+        msg += f" (e.g. track '{track}': {a} then {b})"
+    return (FAIL if bad else PASS), msg
+
+
+def _near_rig(T_world_box: np.ndarray, rig_xy: np.ndarray, range_m: float) -> np.ndarray:
+    """Indices of the boxes whose world XY lies within ``range_m`` of the rig XY at their own time"""
+    return np.flatnonzero(np.linalg.norm(T_world_box[:, :2, 3] - rig_xy, axis=1) <= range_m)
+
+
+def _judge_floor_vs_road(floor_offsets_m: Sequence[float], road_known: bool) -> Tuple[str, str, Dict[str, Any]]:
+    """Status, message and metrics of the cuboid_floor_vs_road check from the vehicle box floors minus the road
+    height under each box"""
+    metrics: Dict[str, Any] = dict(boxes=len(floor_offsets_m))
+    if not road_known or len(floor_offsets_m) < FLOOR_MIN_BOXES:
+        return (
+            PASS,
+            f"not judged ({len(floor_offsets_m)} near vehicle boxes, road {'known' if road_known else 'unknown'})",
+            metrics,
+        )
+    offset = float(np.median(floor_offsets_m))
+    metrics.update(floor_minus_road_m=offset)
+    msg = f"median floor of {len(floor_offsets_m)} near vehicle boxes {offset:+.3f} m from the road under them"
+    if abs(offset) <= FLOOR_PASS_M:
+        return PASS, msg, metrics
+    if abs(offset) <= FLOOR_WARN_M:
+        return WARN, msg, metrics
+    return FAIL, msg + ": the boxes do not sit on the road (a rig frame mismatch?)", metrics
+
+
+def _judge_metadata(meta: Mapping[str, Any], require_metadata: bool) -> Tuple[str, str]:
+    """Status and message of the metadata check (converter provenance and rig origin)"""
+    problems_fail: List[str] = []
+    problems_warn: List[str] = []
+    parts: List[str] = []
+    converter = meta.get("converter")
+    if not isinstance(converter, Mapping):
+        (problems_fail if require_metadata else problems_warn).append("no converter provenance")
+    else:
+        missing = [k for k in ("name", "version", "git_commit", "options") if k not in converter]
+        if missing:
+            problems_fail.append(f"converter provenance lacks {missing}")
+        commit = str(converter.get("git_commit", "unknown"))
+        parts.append(f"{converter.get('name')} {converter.get('version')} {commit[:10]}")
+        if commit == "unknown":
+            problems_warn.append("git commit unknown")
+        if converter.get("git_dirty"):
+            problems_warn.append("converted from a dirty tree")
+    rig_origin = meta.get("rig_origin")
+    if not isinstance(rig_origin, Mapping):
+        (problems_fail if require_metadata else problems_warn).append("no rig_origin")
+    else:
+        try:
+            T = np.asarray(rig_origin["T_rig_source"], dtype=np.float64).reshape(4, 4)
+            offset = np.asarray(rig_origin["offset_m"], dtype=np.float64)
+            if np.abs(offset - T[:3, 3]).max() > 1e-9:
+                problems_fail.append("rig_origin offset_m differs from T_rig_source")
+            if _rotation_error(T) > 1e-6 or np.abs(T[3] - [0, 0, 0, 1]).max() > 0:
+                problems_fail.append("rig_origin T_rig_source is not rigid")
+            if not rig_origin.get("source_frame") or not rig_origin.get("definition"):
+                problems_fail.append("rig_origin lacks source_frame / definition")
+            parts.append(f"rig origin offset {np.round(offset, 3).tolist()} ({rig_origin.get('method')})")
+        except (KeyError, TypeError, ValueError) as e:
+            problems_fail.append(f"malformed rig_origin ({e})")
+    msg = "; ".join(parts) if parts else "no provenance"
+    if problems_fail:
+        return FAIL, msg + "; " + "; ".join(problems_fail + problems_warn)
+    if problems_warn:
+        return WARN, msg + "; " + "; ".join(problems_warn)
+    return PASS, msg
+
+
 class SequenceValidator:
     """Validates one converted NCore V4 sequence (given by its sequence meta JSON)."""
 
@@ -148,11 +689,20 @@ class SequenceValidator:
         frames_per_sensor: int = 5,
         require_cuboids: bool = True,
         overlay_dir: Optional[str] = None,
+        require_metadata: bool = False,
+        road_z_warn_m: float = ROAD_Z_WARN_M,
+        road_z_fail_m: float = ROAD_Z_FAIL_M,
+        road_frames: int = ROAD_FRAMES,
     ) -> None:
         self.sequence_meta = sequence_meta
         self.frames_per_sensor = frames_per_sensor
         self.require_cuboids = require_cuboids
         self.overlay_dir = overlay_dir
+        self.require_metadata = require_metadata
+        self.road_z_warn_m = road_z_warn_m
+        self.road_z_fail_m = road_z_fail_m
+        self.road_frames = road_frames
+        self.road_height: Optional[RoadHeight] = None
         self.report = ValidationReport(sequence_meta=sequence_meta)
         self.logger = logging.getLogger(__name__)
 
@@ -175,14 +725,28 @@ class SequenceValidator:
             self._run_check(f"lidar:{lidar_id}", lambda s=lidar_id: self._check_ray_sensor(s, is_lidar=True))
         for radar_id in loader.radar_ids:
             self._run_check(f"radar:{radar_id}", lambda s=radar_id: self._check_ray_sensor(s, is_lidar=False))
+        self.road_height = self._run_check("rig_road_height", self._check_rig_road_height)
+        for camera_id in loader.camera_ids:
+            self._run_check(f"camera_frames:{camera_id}", lambda c=camera_id: self._check_camera_frames(c))
+        for lidar_id in loader.lidar_ids:
+            self._run_check(f"lidar_timing:{lidar_id}", lambda s=lidar_id: self._check_lidar_timing(s))
+        self._run_check("metadata", self._check_metadata)
         self.observations: List[CuboidTrackObservation] = []
         self.T_world_box: Optional[np.ndarray] = None
         observations = self._run_check("cuboids", self._check_cuboids)
         if observations:
             self.observations = observations
             self.T_world_box = self._run_check("cuboid_world_poses", lambda: self._cuboids_in_world(observations))
+            if self.T_world_box is not None:
+                T_world_box_static = self.T_world_box
+                self._run_check(
+                    "static_object_drift", lambda: self._check_static_drift(observations, T_world_box_static)
+                )
             self._run_check("label_coverage", lambda: self._check_label_coverage(observations))
             self._run_check("cuboid_track_ids", lambda: self._check_track_ids(observations))
+            self._run_check(
+                "cuboid_track_time", lambda: self.report.add("cuboid_track_time", *_judge_track_time(observations))
+            )
             self._run_check("cuboid_dimensions", lambda: self._check_cuboid_dimensions(observations))
             if self.T_world_box is not None:
                 T_world_box = self.T_world_box
@@ -190,6 +754,11 @@ class SequenceValidator:
                     "cuboid_heading_vs_motion", lambda: self._check_cuboid_heading(observations, T_world_box)
                 )
             self._run_check("cuboids_contain_lidar", lambda: self._check_cuboid_lidar_consistency(observations))
+            if self.T_world_box is not None:
+                T_world_box_floor = self.T_world_box
+                self._run_check(
+                    "cuboid_floor_vs_road", lambda: self._check_floor_vs_road(observations, T_world_box_floor)
+                )
         self._run_check("lidar_camera_projection", self._check_projection)
         if self.overlay_dir is not None:
             try:
@@ -210,6 +779,7 @@ class SequenceValidator:
     # ------------------------------------------------------------------
     def _open(self) -> SequenceLoaderV4:
         reader = SequenceComponentGroupsReader([UPath(self.sequence_meta)])
+        self.reader = reader
         has_cuboids = "default" in reader.open_component_readers(CuboidsComponent.Reader)
         loader = SequenceLoaderV4(reader, cuboids_component_group_name="default" if has_cuboids else None)
         self.report.add(
@@ -337,7 +907,7 @@ class SequenceValidator:
             if tuple(image.size) != resolution:
                 problems.append(f"frame {i} decodes to {image.size}, intrinsics say {resolution}")
                 break
-        camera.get_mask_images()
+        problems += _mask_problems(camera.get_mask_images(), resolution)
         status = WARN if camera.frames_count == 0 else (FAIL if problems else PASS)
         rate = (
             (camera.frames_count - 1) / max((frames_ts[-1, 1] - frames_ts[0, 1]) / 1e6, 1e-6)
@@ -488,6 +1058,100 @@ class SequenceValidator:
         if problems:
             msg += "; " + "; ".join(problems)
         self.report.add("label_coverage", status, f"{msg} (trimmed: {window.get('policy')})", **metrics)
+
+    def _check_rig_road_height(self) -> RoadHeight:
+        rh = measure_road_height(self.loader, self.road_frames)
+        status, msg = _judge_road_height(rh, self.road_z_warn_m, self.road_z_fail_m)
+        metrics = {k: v for k, v in asdict(rh).items() if k not in ("lidars", "planes")}
+        self.report.add("rig_road_height", status, msg, lidars=len(rh.lidars), **metrics)
+        return rh
+
+    def _component_meta(self, reader_type: Any, instance: str) -> Dict[str, Any]:
+        readers = self.reader.open_component_readers(reader_type)
+        return dict(readers[instance].generic_meta_data) if instance in readers else {}
+
+    def _check_camera_frames(self, camera_id: str) -> None:
+        camera = self.loader.get_camera_sensor(camera_id)
+        accounting = self._component_meta(CameraSensorComponent.Reader, camera_id).get("frame_accounting")
+        status, msg, metrics = _judge_camera_frames(
+            accounting, camera.frames_count, camera.frames_timestamps_us[:, 1], self.require_metadata
+        )
+        self.report.add(f"camera_frames:{camera_id}", status, msg, **metrics)
+
+    def _check_lidar_timing(self, lidar_id: str) -> None:
+        sensor = self.loader.get_lidar_sensor(lidar_id)
+        frames_ts = sensor.frames_timestamps_us.astype(np.int64)
+        spreads, windows = [], []
+        for i in _sample_indices(sensor.frames_count, self.frames_per_sensor):
+            ts = sensor.get_frame_ray_bundle_timestamp_us(i).astype(np.int64)
+            if len(ts) < LIDAR_TIMING_MIN_RAYS:
+                continue
+            spreads.append(int(ts.max() - ts.min()))
+            windows.append(int(frames_ts[i, 1] - frames_ts[i, 0]))
+        per_point_time = self._component_meta(LidarSensorComponent.Reader, lidar_id).get("per_point_time")
+        status, msg, metrics = _judge_lidar_timing(
+            spreads, windows, None if per_point_time is None else str(per_point_time), self.require_metadata
+        )
+        self.report.add(f"lidar_timing:{lidar_id}", status, msg, **metrics)
+
+    def _check_metadata(self) -> None:
+        status, msg = _judge_metadata(self.loader.generic_meta_data, self.require_metadata)
+        self.report.add("metadata", status, msg)
+
+    def _check_static_drift(self, observations: List[CuboidTrackObservation], T_world_box: np.ndarray) -> None:
+        times = np.unique([o.timestamp_us for o in observations]).astype(np.uint64)
+        speeds = _rig_speeds(self.loader, times[_sample_indices(len(times), 50)])
+        declared = self.loader.generic_meta_data.get("static_classes")
+        static_classes = [str(c) for c in declared] if isinstance(declared, list) and declared else None
+        speed = float(np.median(speeds)) if len(speeds) else 0.0
+        status, msg, metrics = _judge_static_drift(observations, T_world_box, static_classes, speed)
+        # the same numbers for the observations near the rig, reported only (the status stays the one above)
+        obs_ts = np.array([o.timestamp_us for o in observations], dtype=np.uint64)
+        uniq, inverse = np.unique(obs_ts, return_inverse=True)
+        rig_xy = np.asarray(self.loader.pose_graph.evaluate_poses("rig", "world", uniq), dtype=np.float64).reshape(
+            -1, 4, 4
+        )[inverse, :2, 3]
+        near = _near_rig(T_world_box, rig_xy, STATIC_NEAR_RANGE_M)
+        if 0 < len(near) < len(observations) and metrics.get("tracks"):
+            _, _, near_metrics = _judge_static_drift(
+                [observations[i] for i in near], T_world_box[near], static_classes, speed
+            )
+            if near_metrics.get("tracks"):
+                prefix = f"within_{STATIC_NEAR_RANGE_M:.0f}m_"
+                metrics.update({prefix + k: near_metrics[k] for k in ("tracks", "median_m", "p90_m", "max_m")})
+                msg += (
+                    f"; within {STATIC_NEAR_RANGE_M:.0f} m: {near_metrics['tracks']} tracks, median "
+                    f"{near_metrics['median_m']:.2f} / p90 {near_metrics['p90_m']:.2f} m"
+                )
+        self.report.add("static_object_drift", status, msg, **metrics)
+
+    def _check_floor_vs_road(self, observations: List[CuboidTrackObservation], T_world_box: np.ndarray) -> None:
+        """Floors of the vehicle boxes within 20 m of the rig at their label time against the road height"""
+        idx = [
+            i
+            for i, o in enumerate(observations)
+            if any(k in o.class_id.lower() for k in VEHICLE_KEYWORDS) and not o.class_id.startswith("ego_")
+        ]
+        floors: List[float] = []
+        if idx:
+            ts = np.array([observations[i].timestamp_us for i in idx], dtype=np.uint64)
+            uniq, inverse = np.unique(ts, return_inverse=True)
+            T_rig_from_world = np.asarray(
+                self.loader.pose_graph.evaluate_poses("world", "rig", uniq), dtype=np.float64
+            ).reshape(-1, 4, 4)
+            T_rig_box = T_rig_from_world[inverse] @ T_world_box[idx]
+            h = np.array([observations[i].bbox3.dim[2] for i in idx])
+            near = np.hypot(T_rig_box[:, 0, 3], T_rig_box[:, 1, 3]) <= FLOOR_NEAR_RANGE_M
+            rh = self.road_height
+            if rh is not None and rh.road_z_m is not None:
+                # road height under each box (the fitted plane where known: roads can be tilted by a few degrees)
+                slope_x = np.tan(np.radians(rh.pitch_deg or 0.0))
+                slope_y = np.tan(np.radians(rh.roll_deg or 0.0))
+                road = rh.road_z_m + slope_x * T_rig_box[near, 0, 3] + slope_y * T_rig_box[near, 1, 3]
+                floors = (T_rig_box[near, 2, 3] - h[near] / 2 - road).tolist()
+        road_known = self.road_height is not None and self.road_height.road_z_m is not None
+        status, msg, metrics = _judge_floor_vs_road(floors, road_known)
+        self.report.add("cuboid_floor_vs_road", status, msg, **metrics)
 
     def _cuboids_in_world(self, observations: List[CuboidTrackObservation]) -> np.ndarray:
         """World-frame box poses [N, 4, 4] of all observations (pose evaluation batched per reference frame)"""
@@ -721,6 +1385,12 @@ class SequenceValidator:
         if not self.loader.lidar_ids:
             self.report.add("cuboids_contain_lidar", WARN, "no lidar to compare against")
             return
+        # the recording vehicle's own boxes (e.g. a truck cab the lidars cannot see) are not judged
+        ego_classes = set(_json_list(self.loader.generic_meta_data.get("ego_track_classes")))
+        observations = [o for o in observations if not (o.class_id in ego_classes or o.class_id.startswith("ego_"))]
+        if not observations:
+            self.report.add("cuboids_contain_lidar", WARN, "only ego-vehicle cuboids")
+            return
         obs_ts = np.array([o.timestamp_us for o in observations], dtype=np.int64)
         lidars = {lidar_id: self.loader.get_lidar_sensor(lidar_id) for lidar_id in self.loader.lidar_ids}
         lidar_ends = {
@@ -915,10 +1585,23 @@ def validate_sequences(
     frames_per_sensor: int = 5,
     require_cuboids: bool = True,
     overlay_dir: Optional[str] = None,
+    require_metadata: bool = False,
+    road_z_warn_m: float = ROAD_Z_WARN_M,
+    road_z_fail_m: float = ROAD_Z_FAIL_M,
+    road_frames: int = ROAD_FRAMES,
 ) -> List[ValidationReport]:
     """Validate all sequences found under ``paths`` (meta JSONs or output directories)."""
     return [
-        SequenceValidator(meta, frames_per_sensor, require_cuboids, overlay_dir).run()
+        SequenceValidator(
+            meta,
+            frames_per_sensor,
+            require_cuboids,
+            overlay_dir,
+            require_metadata=require_metadata,
+            road_z_warn_m=road_z_warn_m,
+            road_z_fail_m=road_z_fail_m,
+            road_frames=road_frames,
+        ).run()
         for meta in find_sequence_metas(paths)
     ]
 
@@ -931,14 +1614,43 @@ def validate_sequences(
 )
 @click.option("--overlay-dir", type=str, default=None, help="Write lidar-to-camera overlay JPEGs to this folder")
 @click.option("--json-out", type=str, default=None, help="Write the reports as JSON to this file")
+@click.option(
+    "--require-metadata/--no-require-metadata",
+    default=False,
+    show_default=True,
+    help="FAIL sequences without converter provenance, rig_origin, frame_accounting or per_point_time metadata",
+)
+@click.option("--road-z-warn-m", type=float, default=ROAD_Z_WARN_M, show_default=True, help="Road height WARN above")
+@click.option("--road-z-fail-m", type=float, default=ROAD_Z_FAIL_M, show_default=True, help="Road height FAIL above")
+@click.option("--road-frames", type=int, default=ROAD_FRAMES, show_default=True, help="Frames fitted for the road")
 @click.option("--verbose", is_flag=True, default=False)
-def main(paths, frames_per_sensor, require_cuboids, overlay_dir, json_out, verbose) -> None:
+def main(
+    paths,
+    frames_per_sensor,
+    require_cuboids,
+    overlay_dir,
+    json_out,
+    require_metadata,
+    road_z_warn_m,
+    road_z_fail_m,
+    road_frames,
+    verbose,
+) -> None:
     """Validate converted NCore V4 sequences.
 
     PATHS are sequence meta JSON files and/or output directories containing ``<seq>/<seq>.json``.
     """
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
-    reports = validate_sequences(paths, frames_per_sensor, require_cuboids, overlay_dir)
+    reports = validate_sequences(
+        paths,
+        frames_per_sensor,
+        require_cuboids,
+        overlay_dir,
+        require_metadata=require_metadata,
+        road_z_warn_m=road_z_warn_m,
+        road_z_fail_m=road_z_fail_m,
+        road_frames=road_frames,
+    )
     for r in reports:
         click.echo(r.format())
     summary = Counter(r.status for r in reports)

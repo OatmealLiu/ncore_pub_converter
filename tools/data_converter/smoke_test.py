@@ -24,10 +24,12 @@ input folder does not exist under the root are skipped.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import click
@@ -44,7 +46,7 @@ from tools.data_converter.lyft.converter import lyft_v4  # noqa: F401
 from tools.data_converter.once.converter import once_v4  # noqa: F401
 from tools.data_converter.pandaset.converter import pandaset_v4  # noqa: F401
 from tools.data_converter.truckdrive.converter import truckdrive_v4  # noqa: F401
-from tools.data_converter.validate_sequence import FAIL, ValidationReport, validate_sequences
+from tools.data_converter.validate_sequence import FAIL, PASS, ValidationReport, validate_sequences
 
 
 @dataclass(frozen=True)
@@ -55,10 +57,24 @@ class SmokeCase:
     command: str  # converter subcommand
     sequence_id: str  # output sequence id (folder / meta name)
     args: Tuple[str, ...]  # subcommand arguments selecting the sequence (and limiting its size)
+    # validate with --require-metadata (provenance, rig origin): converters that write the 2.0 metadata
+    require_metadata: bool = False
+    # skip the case unless this path exists below the dataset root (e.g. a raw release)
+    required_subpath: Optional[str] = None
+    # file with further subcommand arguments, relative to tools/data_converter (the full-run args)
+    args_file: Optional[str] = None
+    # the converter deliberately skips the sequence: PASS when its done marker lists nothing produced (with this
+    # reason, if given) and no meta exists
+    expect_skip: bool = False
+    expect_skip_reason: Optional[str] = None
+    # number of sensors (cameras + lidars + radars) the sequence must have
+    expected_sensors: Optional[int] = None
 
 
 SMOKE_CASES: Dict[str, SmokeCase] = {
-    "pandaset": SmokeCase("pandaset", "pandaset-v4", "001", ("--sequence-id", "001")),
+    "pandaset": SmokeCase("pandaset", "pandaset-v4", "001", ("--sequence-id", "001"), require_metadata=True),
+    # all six cameras repeat frames (21 distinct images of 80): sparse-source WARN, nothing lost
+    "pandaset_054": SmokeCase("pandaset", "pandaset-v4", "054", ("--sequence-id", "054"), require_metadata=True),
     "aimotive": SmokeCase(
         "aimotive",
         "aimotive-v4",
@@ -76,18 +92,83 @@ SMOKE_CASES: Dict[str, SmokeCase] = {
         "argoverse2-v4",
         "02678d04-cc9f-3148-9f95-1ba66347dff9",
         ("--split", "val", "--log-id", "02678d04-cc9f-3148-9f95-1ba66347dff9"),
+        require_metadata=True,
     ),
-    "cadc": SmokeCase("cadc/cadcd", "cadc-v4", "2019_02_27_0047", ("--sequence-id", "2019_02_27_0047")),
+    "cadc": SmokeCase(
+        "cadc/cadcd", "cadc-v4", "2019_02_27_0047", ("--sequence-id", "2019_02_27_0047"), require_metadata=True
+    ),
+    # the 10 Hz raw streams of the same drive (needs <drive>/raw; skipped otherwise)
+    "cadc_raw10hz": SmokeCase(
+        "cadc/cadcd",
+        "cadc-v4",
+        "2019_02_27_0047",
+        ("--sequence-id", "2019_02_27_0047", "--frames", "raw10hz", "--max-label-frames", "10"),
+        require_metadata=True,
+        required_subpath="2019_02_27/0047/raw",
+    ),
     # a clip of a sequence split at recording holes (000201 has three holes > 5 s)
     "once": SmokeCase("once", "once-v4", "000201_02", ("--sequence-id", "000201_02")),
     "kitti360": SmokeCase(
         "kitti360/KITTI-360",
         "kitti360-v4",
-        "2013_05_28_drive_0003_sync",
-        ("--sequence-id", "2013_05_28_drive_0003_sync", "--max-frames", "60"),
+        "2013_05_28_drive_0003_sync_000002",
+        ("--sequence-id", "2013_05_28_drive_0003_sync_000002", "--max-frames", "60"),
+        require_metadata=True,
     ),
-    "truckdrive": SmokeCase("TruckDrive/TruckDrive", "truckdrive-v4", "scene_35_34", ("--sequence-id", "scene_35_34")),
+    # the production configuration (21 sensors: 11 cameras, 7 Aeva, 3 Ouster; both ego labels): 10 Hz and 5 Hz labels
+    "truckdrive": SmokeCase(
+        "TruckDrive/TruckDrive",
+        "truckdrive-v4",
+        "scene_28_1",
+        ("--sequence-id", "scene_28_1"),
+        require_metadata=True,
+        args_file="truckdrive/convert_args_ncorev2.txt",
+        expected_sensors=21,
+    ),
+    "truckdrive_44_6": SmokeCase(
+        "TruckDrive/TruckDrive",
+        "truckdrive-v4",
+        "scene_44_6",
+        ("--sequence-id", "scene_44_6"),
+        require_metadata=True,
+        args_file="truckdrive/convert_args_ncorev2.txt",
+        expected_sensors=21,
+    ),
+    # a camera without frames: skipped with a done marker
+    "truckdrive_skip": SmokeCase(
+        "TruckDrive/TruckDrive",
+        "truckdrive-v4",
+        "scene_35_33",
+        ("--sequence-id", "scene_35_33"),
+        args_file="truckdrive/convert_args_ncorev2.txt",
+        expect_skip=True,
+        expect_skip_reason="sensor_coverage",
+    ),
+    # cab labelled, trailer not: skipped (both ego labels are required)
+    "truckdrive_skip_ego": SmokeCase(
+        "TruckDrive/TruckDrive",
+        "truckdrive-v4",
+        "scene_35_6",
+        ("--sequence-id", "scene_35_6"),
+        args_file="truckdrive/convert_args_ncorev2.txt",
+        expect_skip=True,
+        expect_skip_reason="ego_labels_incomplete",
+    ),
 }
+
+
+def case_args(case: SmokeCase) -> List[str]:
+    """The subcommand arguments of a case, followed by those of its args file"""
+    extra = (Path(__file__).parent / case.args_file).read_text().split() if case.args_file else []
+    return [*case.args, *extra]
+
+
+def sensor_count(meta: UPath) -> int:
+    from ncore.impl.data.v4.compat import SequenceLoaderV4
+    from ncore.impl.data.v4.components import SequenceComponentGroupsReader
+
+    loader = SequenceLoaderV4(SequenceComponentGroupsReader([meta]), "default")
+    return len(loader.camera_ids) + len(loader.lidar_ids) + len(loader.radar_ids)
 
 
 @dataclass
@@ -111,12 +192,14 @@ def run_case(
     root = data_root / case.root_subdir
     if not root.exists():
         return SmokeResult(dataset, "SKIP", 0.0, f"no input folder {root}")
+    if case.required_subpath is not None and not (root / case.required_subpath).exists():
+        return SmokeResult(dataset, "SKIP", 0.0, f"no {root / case.required_subpath}")
 
     output_dir = output_root / dataset
     start = time.monotonic()
     try:
         cli.main(
-            args=["--root-dir", str(root), "--output-dir", str(output_dir), case.command, *case.args],
+            args=["--root-dir", str(root), "--output-dir", str(output_dir), case.command, *case_args(case)],
             standalone_mode=False,
         )
     except Exception as e:  # noqa: BLE001 -- a failing conversion is a smoke-test result
@@ -125,9 +208,29 @@ def run_case(
     seconds = time.monotonic() - start
 
     meta = output_dir / case.sequence_id / f"{case.sequence_id}.json"
+    if case.expect_skip:
+        marker = output_dir / "_done" / f"{case.sequence_id}.json"
+        if meta.exists() or not marker.exists():
+            return SmokeResult(
+                dataset, FAIL, seconds, f"expected a skip: meta {meta.exists()}, marker {marker.exists()}"
+            )
+        record = json.loads(marker.read_text())
+        if record.get("produced"):
+            return SmokeResult(dataset, FAIL, seconds, f"expected a skip, marker lists {record['produced']}")
+        reason = (record.get("skipped") or {}).get("reason")
+        if case.expect_skip_reason is not None and reason != case.expect_skip_reason:
+            return SmokeResult(dataset, FAIL, seconds, f"skipped with {reason}, expected {case.expect_skip_reason}")
+        return SmokeResult(dataset, PASS, seconds, f"skipped as expected ({reason}) in {seconds:.0f} s")
     if not meta.exists():
         return SmokeResult(dataset, FAIL, seconds, f"no sequence meta at {meta}")
-    report = validate_sequences([str(meta)], frames_per_sensor=frames_per_sensor, overlay_dir=overlay_dir)[0]
+    if case.expected_sensors is not None and (n := sensor_count(meta)) != case.expected_sensors:
+        return SmokeResult(dataset, FAIL, seconds, f"{n} sensors, expected {case.expected_sensors}")
+    report = validate_sequences(
+        [str(meta)],
+        frames_per_sensor=frames_per_sensor,
+        overlay_dir=overlay_dir,
+        require_metadata=case.require_metadata,
+    )[0]
     return SmokeResult(dataset, report.status, seconds, f"converted in {seconds:.0f} s", report)
 
 
@@ -161,7 +264,7 @@ def main(
 
     click.echo("\nSmoke test summary:")
     for r in results:
-        click.echo(f"  {r.dataset:12s} {r.status:5s} {r.message}")
+        click.echo(f"  {r.dataset:16s} {r.status:5s} {r.message}")
     if any(r.status == FAIL for r in results) or all(r.status == "SKIP" for r in results):
         raise SystemExit(1)
 
