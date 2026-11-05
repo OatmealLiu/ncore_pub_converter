@@ -88,6 +88,7 @@ from tools.data_converter.truckdrive.utils import (
     DEFAULT_MIN_SENSOR_COVERAGE,
     DONE_DIR,
     EGO_CLASSES,
+    EXCLUDED_SCENES,
     KNOWN_CAMERA_PERIODS_US,
     LABEL_MAPPING,
     MASK_BLACK_MAX,
@@ -736,6 +737,8 @@ class TruckDriveConverter4(FileBasedDataConverter):
         staging = self.output_dir / STAGING_DIR / sequence_id
         archive = SceneArchive(self.root_dir / sequence_id)
         try:
+            if self.sensor_set != "all" and sequence_id in EXCLUDED_SCENES:
+                raise SceneSkipped(sequence_id, "bad_labels", details=EXCLUDED_SCENES[sequence_id])
             self.logger.info(f"Converting TruckDrive scene {sequence_id}")
             plan = plan_scene(
                 archive,

@@ -26,7 +26,8 @@ cameras common to the 11- and 15-camera batches, the 7 Aeva units and the 3 Oust
 the radars are not written. A scene is converted only if each of the 21 sensors has at least 95 % of the frames
 expected at its period in the clip (Ouster: full sweeps at 100 ms; batches 2-18 record only 3 ms Ouster packets)
 and if the truck's own cab and trailer (``ego_cab``, ``ego_trailer``) are each labelled at 95 % of the label
-instants, since downstream exports remove the truck's LiDAR self-returns with these boxes. Each scene is written to
+instants, since downstream exports remove the truck's LiDAR self-returns with these boxes. ``scene_41_3`` is
+excluded for its labels (vehicle boxes 6.5-7 m below the road), so 101 scenes are converted. Each scene is written to
 a staging folder, checked and then moved into place. Every attempted scene gets a done marker
 (``_done/<scene>.json``); skipped scenes are listed with their reason and the coverage of each sensor or the ego
 shares in ``skipped_scenes.tsv``. Without ``--sensor-set`` every sensor found is written.
@@ -37,8 +38,8 @@ Ego Poses
 rig is the FLU ``velodyne`` frame on the cab (the frame of the 3D boxes). The stored rig is moved to the road
 below the TF ``base_link`` (plausibly the rear-axle centre), with the ``velodyne`` axes kept; the offset is
 recorded per scene in the sequence meta ``rig_origin`` and ``--rig-origin source`` keeps the ``velodyne``
-rig. The axle height (``base_link`` above the road) is one constant, 0.56 m, measured on the 103 scenes (IQR
-0.027 m, every batch within 0.025 m). The first rig pose is stored as the static ``world -> world_global`` pose, so ``world_global`` is the
+rig. The axle height (``base_link`` above the road) is one constant, 0.56 m, measured on the 101 converted scenes
+(IQR 0.027 m, every batch within 0.025 m). The first rig pose is stored as the static ``world -> world_global`` pose, so ``world_global`` is the
 scene-local world frame (not gravity aligned, no geo-reference).
 
 The released trajectories contain glitches: 253 scenes start or end with 1-10 poses 0.5-5 m off the smooth
@@ -82,7 +83,9 @@ time offsets is not documented and could not be determined reliably from the dat
 is stored as a snapshot at the file timestamp (world geometry exact; the returns on traffic-sign plates do
 not move with their time offset, which confirms the compensation); an opt-in mode decompensates with an
 assumed time shift. Raw per-point Aeva fields (reflectivity, velocity, time offset) are kept as frame generic
-data. Ouster sweeps are raw, with per-point times; packet-mode batches are skipped.
+data. Ouster sweeps are raw, with per-point time = file timestamp + ``rel_time``; a check against the Aeva
+snapshots on vertical structures finds every unit's time base within 10 ms in every batch, so no shift is applied.
+Packet-mode batches are skipped.
 
 Radar Sensors
 ^^^^^^^^^^^^^

@@ -16,12 +16,12 @@
     "tool": "measure_rig_origin --anchor-xy-json base_link_anchors.json --group-key truckdrive_batch (road plane under the TF base_link; fused 7 Aeva + 3 Ouster fits of the old clips)",
     "input_root": "/lustre/fs12/portfolios/nvr/projects/nvr_dvl_research/users/mingxuanl/datasets/ncoreV4/truckdrive (old clips, velodyne rig)",
     "source_json": "ncoreV4_conversion_logs/_measure2/20261105_041239/road_truckdrive.json",
-    "scenes": "the 102 scenes truckdrive-inventory selects from ego_labelled_scenes.txt (scene_35_22 skipped: lidar_ouster_sideward_right covers 0.224 of the clip)",
+    "scenes": "the 101 scenes truckdrive-inventory selects from ego_labelled_scenes.txt (scene_35_22 skipped: lidar_ouster_sideward_right covers 0.224 of the clip; scene_41_3 excluded for its labels, bad_labels)",
     "date": "2026-11-05",
-    "sequences": 102,
-    "median_m": 0.5619,
-    "iqr_m": 0.0275,
-    "within_0p05_of_constant": 0.971,
+    "sequences": 101,
+    "median_m": 0.5622,
+    "iqr_m": 0.0271,
+    "within_0p05_of_constant": 0.97,
     "max_abs_deviation_m": 0.103,
     "by_batch": {
       "28": {
@@ -49,8 +49,8 @@
         "median_m": 0.566
       },
       "41": {
-        "n": 8,
-        "median_m": 0.555
+        "n": 7,
+        "median_m": 0.558
       },
       "42": {
         "n": 12,

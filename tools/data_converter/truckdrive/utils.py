@@ -553,10 +553,16 @@ OUSTER_PACKET_MAX_PERIOD_US = 20_000  # files closer than this are 3 ms packets,
 # Shift added to an Ouster unit's per-point times (file timestamp + rel_time) where truckdrive-timing-check
 # --mode ouster finds the unit's time base off; unit -> shift, or unit -> {batch: shift}. Empty: on the 103 selected
 # scenes (2026-11-05; 3 runs, up to every clip >= 10 m/s per batch) every unit's best shift is 0 or +10 ms in every
-# batch; the contrast criterion is marginal (0.80-0.85) in 1-3 unit-batch cells per run.
+# batch; the contrast criterion is marginal (0.80-0.85) in 1-3 unit-batch cells per run. The time base was accepted
+# as is by the user on 2026-11-05 (round-1 review M3 c).
 OUSTER_TIME_SHIFT_US: Dict[str, Any] = {}
 # Ego labels the depth / occupancy export removes self-returns with (round-1 review M4)
 MIN_EGO_LABEL_SHARE = 0.95
+# Scenes the v2 sensor sets skip for their labels (reason bad_labels; user decision 2026-11-05): scene -> evidence
+EXCLUDED_SCENES: Dict[str, str] = {
+    "scene_41_3": "8 vehicle tracks labelled 6.5-7 m below the road with no LiDAR points (cuboid_floor_vs_road -6.5 m); "
+    "the old clip has the same boxes",
+}
 DEFAULT_MIN_SENSOR_COVERAGE = 0.95
 KNOWN_CAMERA_PERIODS_US = (66_667, 100_000, 200_000)  # sanity only (warning)
 AEVA_MIN_RANGE_M = 1.0  # returns closer than this (self returns of the truck) are dropped
@@ -972,6 +978,7 @@ SKIP_REASONS = (
     "pose_residual",
     "short_labelled_run",
     "ego_labels_incomplete",
+    "bad_labels",
 )
 
 

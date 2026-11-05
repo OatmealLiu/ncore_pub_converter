@@ -101,7 +101,7 @@ sequence meta data (`truckdrive_camera_coverage`), the ego shares in `ego_tracks
 Each scene is written to `<out>/.staging/<scene>`, checked (exactly the 21 sensors, coverage recomputed from
 the store, both ego shares) and only then moved to `<out>/<scene>`. Every attempted scene gets a done marker
 `<out>/_done/<scene>.json` listing what it produced, or, for a skipped scene, the reason (`sensor_coverage`,
-`ego_labels_incomplete`, `sensor_set_mismatch`, `no_base_link`, `pose_residual`, `short_labelled_run`) with the
+`ego_labels_incomplete`, `bad_labels`, `sensor_set_mismatch`, `no_base_link`, `pose_residual`, `short_labelled_run`) with the
 coverage of each sensor or the two ego shares; the run continues with the next scene and ends with
 `<out>/skipped_scenes.tsv` and a summary by reason and failing sensor.
 
@@ -111,7 +111,10 @@ no ego labels at all (scenes per batch: 28: 9, 35: 16, 36: 4, 37: 1, 38: 19, 40:
 103 record cameras at 10 Hz; labels are 10 Hz in batches 28-40 and 5 Hz in 41, 42 and 44 (native rates kept).
 `truckdrive-inventory` gives the final selection on the raw data. Scenes with a camera without frames, such as
 `scene_35_33`, are skipped with `sensor_coverage`; scenes without trailer labels, such as `scene_35_6`, with
-`ego_labels_incomplete`.
+`ego_labels_incomplete`. On the 103 it selects 101: `scene_35_22` fails coverage (`lidar_ouster_sideward_right`
+covers 0.224 of the clip) and `scene_41_3` is excluded for its labels (`bad_labels`, `EXCLUDED_SCENES` in `utils.py`:
+8 vehicle tracks are labelled 6.5-7 m below the road with no LiDAR points, as in the old clip; user decision
+2026-11-05). `--sensor-set all` converts excluded scenes.
 
 Selection tools (see the module docstrings):
 
@@ -141,7 +144,7 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   (`no_base_link`). Extrinsics, the trajectory and the cuboids are re-expressed; sensor and box poses in
   `world_global` do not change. `--rig-origin source` keeps the old `velodyne` rig. The axle height
   (`base_link` above the road) is one constant, 0.56 m: measured with `measure_rig_origin --anchor-xy-json` on
-  the old clips (7 Aeva + 3 Ouster road fits) of the 103 selected scenes, median 0.562 m, IQR 0.027 m, every batch
+  the old clips (7 Aeva + 3 Ouster road fits) of the 101 selected scenes, median 0.562 m, IQR 0.027 m, every batch
   within 0.025 m and no scene more than 0.103 m off. It misses the nominal 0.48 m (22.5-inch tyre): `base_link` is
   at (-2.177, 0, -2.528) m in `velodyne` in every batch, yet `velodyne` sits about 0.14 m higher above the road
   in batches 21-44 than in the (dropped) batches 5-12; accepted by the user. The first rig pose is
@@ -213,7 +216,8 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   surfaces facing along track, shifted by delta = -200 ... +100 ms, against the Aeva snapshot clouds. Over three runs
   (3 / 5 / all clips at >= 10 m/s per batch) the best delta of every unit in every batch is 0 or +10 ms, never a
   sweep off, so no `OUSTER_TIME_SHIFT_US` is applied; the residual contrast against delta +- 50 ms is <= 0.8 in all
-  but 1-3 unit-batch cells per run (0.80-0.85, e.g. `forward_center` batch 38: 0.803 in the all-clip run).
+  but 1-3 unit-batch cells per run (0.80-0.85, e.g. `forward_center` batch 38: 0.803 in the all-clip run). The
+  time base was accepted as is by the user on 2026-11-05.
 - **Radar** (Continental ARS540): one joint 20 Hz cloud in the `radar_conti542_forward_left_high` frame,
   split by `sensor_id` 1-8 into the eight calibrated radars (the split reproduces the native per-sensor
   range / azimuth / elevation exactly). Ids 9 and 10 have no extrinsic and are dropped. All detections of

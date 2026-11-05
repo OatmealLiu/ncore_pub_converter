@@ -365,6 +365,22 @@ class TestEgo(_Base):
         self.convert(["scene_35_930"], out=plain, sensor_set="all")
         self.assertEqual(self.marker("scene_35_930", plain)["produced"], ["scene_35_930"])
 
+    def test_excluded_scene_is_skipped(self):
+        """scene_41_3 (vehicle boxes below the road) is skipped with bad_labels by the converter and the inventory"""
+        from tools.data_converter.truckdrive.inventory import inventory_scene
+
+        make_scene(self.root, "scene_41_3")
+        self.convert(["scene_41_3"])
+        marker = self.assert_skipped("scene_41_3", "bad_labels")
+        self.assertIn("below the road", marker["skipped"]["details"])
+        self.assertIn("bad_labels", (self.out / "skipped_scenes.tsv").read_text())
+        row = inventory_scene((str(self.root), "scene_41_3", {"sensor_set": "cams11_aeva7_ouster3"}))["row"]
+        self.assertEqual((row["status"], row["reason"]), ("skipped", "bad_labels"))
+        # no effect with --sensor-set all
+        plain = Path(self._tmp.name) / "all"
+        self.convert(["scene_41_3"], out=plain, sensor_set="all")
+        self.assertEqual(self.marker("scene_41_3", plain)["produced"], ["scene_41_3"])
+
     def test_v2_sensor_set_requires_keep_ego_vehicle(self):
         make_scene(self.root)
         with self.assertRaises(ValueError):

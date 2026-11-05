@@ -48,6 +48,7 @@ from tools.data_converter.truckdrive.converter import MIN_LABELLED_SECONDS, ego_
 from tools.data_converter.truckdrive.utils import (
     DEFAULT_MIN_SENSOR_COVERAGE,
     EGO_CLASSES,
+    EXCLUDED_SCENES,
     MIN_EGO_LABEL_SHARE,
     POSE_MAX_RESIDUAL_M,
     RIG_FRAME,
@@ -112,6 +113,11 @@ def inventory_scene(job: Tuple[str, str, Dict[str, Any]]) -> Dict[str, Any]:
     sensors_set = SENSOR_SETS[opts["sensor_set"]] or ()
     row: Dict[str, Any] = {"scene": scene, "batch": batch, "status": "skipped"}
     out: Dict[str, Any] = {"row": row, "anchor": None, "ego": None, "template": []}
+    if opts["sensor_set"] != "all" and scene in EXCLUDED_SCENES:
+        skip = SceneSkipped(scene, "bad_labels", details=EXCLUDED_SCENES[scene])
+        row.update(reason=skip.reason, details=skip.details)
+        out["skip"] = skip.to_meta()
+        return out
     archive = SceneArchive(UPath(root_dir) / scene)
     try:
         try:
