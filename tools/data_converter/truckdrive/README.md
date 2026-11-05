@@ -214,9 +214,11 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   sensor sets such scenes fail the coverage rule). The time base was checked with
   `truckdrive-timing-check --mode ouster` on the old clips of the 103 scenes (2026-11-05): Ouster returns on vertical
   surfaces facing along track, shifted by delta = -200 ... +100 ms, against the Aeva snapshot clouds. Over three runs
-  (3 / 5 / all clips at >= 10 m/s per batch) the best delta of every unit in every batch is 0 or +10 ms, never a
-  sweep off, so no `OUSTER_TIME_SHIFT_US` is applied; the residual contrast against delta +- 50 ms is <= 0.8 in all
-  but 1-3 unit-batch cells per run (0.80-0.85, e.g. `forward_center` batch 38: 0.803 in the all-clip run). The
+  (3 / 5 / all clips at >= 10 m/s per batch) the best delta is 0 or +10 ms in every unit-batch cell, except
+  `sideward_left` batch 38 in the 5-clip run (+30 ms), which is 0 ms with all 15 clips; no cell is near one sweep
+  (-100 ms), so no `OUSTER_TIME_SHIFT_US` is applied. The residual contrast against delta +- 50 ms is <= 0.8 in all
+  but 1-2 unit-batch cells per run (0.80-0.85, e.g. `forward_center` batch 38: 0.803 in the all-clip run), and
+  `sideward_left` has no measured cell in one batch per run (35 in the 3-clip run, 41 in the all-clip run). The
   time base was accepted as is by the user on 2026-11-05.
 - **Radar** (Continental ARS540): one joint 20 Hz cloud in the `radar_conti542_forward_left_high` frame,
   split by `sensor_id` 1-8 into the eight calibrated radars (the split reproduces the native per-sensor

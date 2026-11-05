@@ -84,7 +84,8 @@ is stored as a snapshot at the file timestamp (world geometry exact; the returns
 not move with their time offset, which confirms the compensation); an opt-in mode decompensates with an
 assumed time shift. Raw per-point Aeva fields (reflectivity, velocity, time offset) are kept as frame generic
 data. Ouster sweeps are raw, with per-point time = file timestamp + ``rel_time``; a check against the Aeva
-snapshots on vertical structures finds every unit's time base within 10 ms in every batch, so no shift is applied.
+snapshots on vertical structures finds no unit a sweep off (with all clips of a batch the best shift is 0 or
++10 ms), so no shift is applied.
 Packet-mode batches are skipped.
 
 Radar Sensors

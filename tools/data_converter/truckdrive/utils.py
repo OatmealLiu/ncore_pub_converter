@@ -552,9 +552,10 @@ OUSTER_SWEEP_PERIOD_US = 100_000  # 10 Hz rotation: the Ouster coverage is count
 OUSTER_PACKET_MAX_PERIOD_US = 20_000  # files closer than this are 3 ms packets, not sweeps
 # Shift added to an Ouster unit's per-point times (file timestamp + rel_time) where truckdrive-timing-check
 # --mode ouster finds the unit's time base off; unit -> shift, or unit -> {batch: shift}. Empty: on the 103 selected
-# scenes (2026-11-05; 3 runs, up to every clip >= 10 m/s per batch) every unit's best shift is 0 or +10 ms in every
-# batch; the contrast criterion is marginal (0.80-0.85) in 1-3 unit-batch cells per run. The time base was accepted
-# as is by the user on 2026-11-05 (round-1 review M3 c).
+# scenes (2026-11-05; 3 runs: 3 / 5 / all clips >= 10 m/s per batch) the best shift is 0 or +10 ms in every
+# unit-batch cell, except sideward_left batch 38 in the 5-clip run (+30 ms, contrast 0.845), which is 0 ms with all
+# 15 clips; no cell is near one sweep (-100 ms). The contrast criterion misses (0.80-0.85) in 1-2 cells per run.
+# Accepted as is by the user on 2026-11-05 (round-1 review M3 c).
 OUSTER_TIME_SHIFT_US: Dict[str, Any] = {}
 # Ego labels the depth / occupancy export removes self-returns with (round-1 review M4)
 MIN_EGO_LABEL_SHARE = 0.95
