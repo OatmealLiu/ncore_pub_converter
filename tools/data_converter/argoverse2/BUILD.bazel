@@ -17,6 +17,8 @@ load("@ncore_pip_deps//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 load("//bazel/pytest:defs.bzl", "pytest_test")
 
+exports_files(["convert_args_ncorev2.txt"])
+
 # Argoverse 2 specific utilities: feather readers, sensor maps, lidar unit split
 py_library(
     name = "pylib_utils",
@@ -37,6 +39,7 @@ py_library(
     srcs = [
         "converter.py",
     ],
+    data = ["rig_origin.json"],
     # used by //tools/data_converter:smoke_test
     visibility = ["//tools/data_converter:__pkg__"],
     deps = [
@@ -49,6 +52,7 @@ py_library(
         requirement("universal_pathlib"),
         "//ncore:pylib",
         "//tools/data_converter:pylib_cli",
+        "//tools/data_converter:pylib_converter_utils",
         "//tools/data_converter:pylib_structured_lidar_model",
     ],
 )
@@ -78,9 +82,13 @@ pytest_test(
         requirement("numpy"),
         requirement("parameterized"),
         requirement("pyarrow"),
+        requirement("scipy"),
         requirement("torch"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
+        "//tools/data_converter:pylib_converter_test_utils",
+        "//tools/data_converter:pylib_converter_utils",
+        "//tools/data_converter:pylib_validate_sequence",
     ],
 )
 
@@ -88,9 +96,11 @@ pytest_test(
 pytest_test(
     name = "pytest_utils",
     srcs = ["utils_test.py"],
+    data = ["rig_origin.json"],
     python_versions = ["3.11"],
     deps = [
         ":pylib_utils",
+        "//tools/data_converter:pylib_converter_utils",
         requirement("numpy"),
         requirement("pyarrow"),
         requirement("torch"),

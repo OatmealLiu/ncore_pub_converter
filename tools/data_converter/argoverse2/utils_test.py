@@ -24,6 +24,7 @@ more-than-one-revolution column wrap) against regressions.
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 
@@ -38,13 +39,21 @@ from upath import UPath
 from ncore.impl.data.types import IdealPinholeCameraModelParameters, ShutterType
 from ncore.impl.sensors.lidar import StructuredLidarModel
 from tools.data_converter.argoverse2.utils import (
+    AV2_CATEGORY_MAP,
+    STATIC_CLASSES,
     VLP32C_N_BEAMS,
     VLP32C_SCAN_DURATION_US,
+    GroundHeightRaster,
     build_vlp32c_model,
     derive_vlp32c_geometry,
+    float16_step_m,
+    map_rig_height,
+    parse_city_code,
+    read_ground_height_raster,
     read_intrinsics,
     reconstruct_model_elements,
 )
+from tools.data_converter.converter_utils import load_rig_origin
 
 
 # A VLP-32C-like, deliberately non-uniform elevation table (degrees), and a
@@ -275,6 +284,78 @@ class TestReadIntrinsics(unittest.TestCase):
         # The raw lens coefficients are kept verbatim (not applied to the images).
         self.assertEqual(intrinsics["ring_front_center"].original_distortion_k1k2k3, (-0.27, 0.11, -0.018))
         self.assertEqual(intrinsics["ring_rear_left"].original_distortion_k1k2k3, (-0.26, 0.10, -0.017))
+
+
+class TestAv2Map(unittest.TestCase):
+    def _map_dir(self, tmp: str, heights: np.ndarray, sim2: dict, extra: bool = False) -> UPath:
+        d = UPath(tmp) / "map"
+        d.mkdir(parents=True, exist_ok=True)
+        np.save(str(d / "abc_ground_height_surface____PIT.npy"), heights.astype(np.float16))
+        (d / "abc___img_Sim2_city.json").write_text(json.dumps(sim2))
+        if extra:
+            np.save(str(d / "def_ground_height_surface____PIT.npy"), heights.astype(np.float16))
+        return d
+
+    def test_ground_height_raster_lookup(self):
+        heights = np.arange(12, dtype=np.float32).reshape(3, 4)
+        heights[2, 3] = np.nan
+        sim2 = {"R": [1.0, 0.0, 0.0, 1.0], "t": [10.0, 20.0], "s": 2.0}  # pixel = (xy + t) * 2
+        with tempfile.TemporaryDirectory() as tmp:
+            raster = read_ground_height_raster(self._map_dir(tmp, heights, sim2))
+            assert raster is not None
+            xy = np.array([[-10.0, -20.0], [-9.26, -19.6], [-8.6, -19.4], [-8.4, -19.0], [100.0, 0.0]])
+            # (0, 0) -> row 0 col 0; (1.48, 0.8) -> col 1 row 0; (2.8, 1.2) -> col 2 row 1; (3.2, 2.0) -> NaN cell
+            np.testing.assert_array_equal(raster.height_at(xy)[:3], [0.0, 1.0, 6.0])
+            self.assertTrue(np.isnan(raster.height_at(xy)[3:]).all())
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(read_ground_height_raster(self._map_dir(tmp, heights, sim2, extra=True)))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(read_ground_height_raster(UPath(tmp) / "map"))
+
+    def test_map_rig_height(self):
+        # sloped ground z = 0.1 x (30 cm cells), NaN holes; poses 0.33 m above it
+        xs, ys = np.meshgrid(np.arange(400) * 0.3, np.arange(100) * 0.3)
+        heights = (0.1 * xs).astype(np.float32)
+        heights[:, 100:120] = np.nan
+        raster = GroundHeightRaster(heights, np.eye(2), np.zeros(2), 1.0 / 0.3)
+        T = np.tile(np.eye(4), (200, 1, 1))
+        T[:, 0, 3] = np.linspace(1.0, 110.0, 200)
+        T[:, 1, 3] = 15.0
+        T[:, 2, 3] = 0.1 * (np.floor(T[:, 0, 3] / 0.3) * 0.3) + 0.33
+        qa = map_rig_height(T, raster)
+        assert qa is not None
+        self.assertAlmostEqual(qa.median_m, 0.33, delta=0.01)
+        self.assertLess(qa.samples, 200)
+        self.assertIsNone(map_rig_height(T[:20], raster))
+
+    def test_float16_step(self):
+        self.assertEqual(float16_step_m(30.73), 0.015625)
+        self.assertEqual(float16_step_m(100.0), 0.0625)
+        self.assertEqual(float16_step_m(-40.0), 0.03125)
+
+    def test_parse_city_code(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = UPath(tmp)
+            (d / "log_map_archive_0b86f508-5df9-4a46-bc59-5b9536dbde9f____PIT_city_31785.json").write_text("{}")
+            self.assertEqual(parse_city_code(d), "PIT")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(parse_city_code(UPath(tmp)))
+        with tempfile.TemporaryDirectory() as tmp:  # the two logs whose map was re-based ("_from_<id>_zvals")
+            d = UPath(tmp)
+            (
+                d / "log_map_archive_01bb304d-7bd8-35f8-bbef-7086b688e35e____WDC_city_74094_from_38282_zvals.json"
+            ).write_text("{}")
+            self.assertEqual(parse_city_code(d), "WDC")
+
+    def test_static_classes_are_mapped(self):
+        self.assertTrue(set(STATIC_CLASSES) <= set(AV2_CATEGORY_MAP.values()))
+
+    def test_rig_origin_json(self):
+        origin = load_rig_origin(UPath(__file__).parent / "rig_origin.json", mode="dataset")
+        x, y, z = origin.offset_m
+        self.assertEqual((x, y), (0.0, 0.0))
+        self.assertTrue(-0.36 <= z <= -0.30, z)
+        self.assertEqual(origin.source_frame, "argoverse2:egovehicle")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,80 @@
+{
+  "schema": 1,
+  "dataset": "argoverse2",
+  "source_frame": "argoverse2:egovehicle",
+  "definition": "road plane below the egovehicle origin (rear-axle centre); x, y kept",
+  "method": "dataset_constant",
+  "offset_m": [
+    0.0,
+    0.0,
+    -0.31
+  ],
+  "rotation_xyz_deg": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "nominal": {
+    "axle_height_m": 0.33,
+    "source": "spec 01 default; measured 0.31"
+  },
+  "measurement": {
+    "tool": "measure_rig_origin (fused capture-time LiDAR road plane, 4-15 m ring, validator estimate_road_plane)",
+    "date": "2026-11-05",
+    "input_root": "/lustre/fs12/portfolios/nvr/projects/nvr_dvl_research/users/mingxuanl/datasets/ncoreV4/argoverse2",
+    "sequences": 850,
+    "road_frames": 20,
+    "road_z_median_m": -0.3101,
+    "road_z_iqr_m": 0.059,
+    "road_z_p10_p90_m": [
+      -0.353,
+      -0.232
+    ],
+    "groups": {
+      "uuid_v3": {
+        "n": 791,
+        "median_m": -0.309
+      },
+      "uuid_v4": {
+        "n": 59,
+        "median_m": -0.317
+      }
+    },
+    "rule_met": false,
+    "measured_with_commit": "e820495204",
+    "by_city": {
+      "MIA": {
+        "n": 303,
+        "median_m": -0.3012
+      },
+      "PIT": {
+        "n": 298,
+        "median_m": -0.3165
+      },
+      "WDC": {
+        "n": 105,
+        "median_m": -0.297
+      },
+      "DTW": {
+        "n": 96,
+        "median_m": -0.3274
+      },
+      "ATX": {
+        "n": 29,
+        "median_m": -0.3079
+      },
+      "PAO": {
+        "n": 19,
+        "median_m": -0.3283
+      }
+    },
+    "with_constant": {
+      "median_abs_z_m": 0.029,
+      "within_0p05": 0.754,
+      "logs_over_0p15_m": 2,
+      "logs_over_0p25_m": 0
+    },
+    "decision": "Accepted -0.31 m (round-1 review D1, 2026-11-05) after the city check: every city with >= 5 logs lies within 0.02 m of the constant (largest PAO -0.0183 m, n 19). Gate amended to: no FAIL, median |z| <= 0.05 m, WARN logs listed (no single constant reaches >= 95 % within +-0.05 m; -0.31 gives 75 %)."
+  },
+  "vehicle": null
+}

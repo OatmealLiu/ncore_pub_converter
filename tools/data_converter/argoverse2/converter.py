@@ -20,7 +20,7 @@ from __future__ import annotations
 import json
 import logging
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Dict, List, Literal, Optional
 
 import click
@@ -53,11 +53,15 @@ from ncore.impl.data.v4.components import (
     SequenceComponentGroupsWriter,
 )
 from ncore.impl.data.v4.types import ComponentGroupAssignments
-from ncore.impl.data_converter.base import FileBasedDataConverter, FileBasedDataConverterConfig
+from ncore.impl.data_converter.base import FileBasedDataConverter
 from tools.data_converter.argoverse2.utils import (
     AV2_CATEGORY_MAP,
     CAMERA_NAMES,
     LIDAR_NAMES,
+    LIDAR_PER_POINT_TIME,
+    POSE_EXTRAPOLATION_BASELINE_US,
+    POSE_EXTRAPOLATION_WARN_US,
+    STATIC_CLASSES,
     VLP32C_N_BEAMS,
     Vlp32cGeometry,
     assign_lidar_units,
@@ -65,18 +69,35 @@ from tools.data_converter.argoverse2.utils import (
     derive_vlp32c_geometry,
     list_log_ids,
     list_sensor_timestamps,
+    map_rig_height,
+    parse_city_code,
     read_annotations,
     read_city_se3_ego,
     read_ego_se3_sensor,
+    read_ground_height_raster,
     read_intrinsics,
     read_lidar_sweep,
     reconstruct_model_elements,
 )
-from tools.data_converter.cli import cli
+from tools.data_converter.cli import cli, public_converter_options
+from tools.data_converter.converter_utils import (
+    RIG_FRAME_NOTE,
+    FrameAccounting,
+    PublicConverterConfig,
+    RigOrigin,
+    RigOriginPosesWriter,
+    converter_provenance,
+    extend_pose_timeline,
+    load_rig_origin,
+    sequence_meta_extras,
+)
 
 
 # Argoverse 2 timestamps are nanoseconds; NCore V4 uses microseconds.
 NS_PER_US = 1000
+
+
+RIG_ORIGIN_JSON = UPath(__file__).parent / "rig_origin.json"
 
 
 def _ns_to_us(value_ns: int) -> int:
@@ -89,7 +110,7 @@ def _ns_to_us(value_ns: int) -> int:
 
 
 @dataclass(kw_only=True, slots=True)
-class Argoverse2Converter4Config(FileBasedDataConverterConfig):
+class Argoverse2Converter4Config(PublicConverterConfig):
     """Configuration for Argoverse 2 to NCore V4 conversion."""
 
     split: str = "val"
@@ -112,13 +133,15 @@ class Argoverse2Converter4(FileBasedDataConverter):
 
     Sensor assumptions (sourced from the AV2 devkit and User Guide):
 
-    - Cameras: 9 cameras (7 ring + 2 stereo). Imagery is shipped already
-      undistorted, so a pinhole model with zero distortion is exact. Because the
-      released imagery is already undistorted (a single capture timestamp per
-      image, no rolling-shutter metadata), global shutter is assumed ->
-      ``ShutterType.GLOBAL``. The original lens radial-distortion coefficients
+    - Rig: the AV2 egovehicle frame (rear-axle centre at axle height, x forward, y left, z up) moved straight down
+      onto the road by the dataset constant of ``rig_origin.json`` (``RigOriginPosesWriter`` re-expresses
+      extrinsics, trajectory and anchor; cuboids follow). All internal computations stay in the egovehicle frame.
+    - Cameras: 9 cameras (7 ring + 2 stereo). "All camera imagery is provided in an undistorted format" (AV2 User
+      Guide), so a pinhole model with zero distortion is exact, and "the nine global shutter cameras are
+      synchronized to the lidar" -> ``ShutterType.GLOBAL``. The original lens radial-distortion coefficients
       ``(k1, k2, k3)`` are not applied but are preserved per camera in the camera
-      component ``generic_meta_data`` under ``av2_original_distortion``.
+      component ``generic_meta_data`` under ``av2_original_distortion``. Cameras without extrinsics (the stereo pair
+      of 38 logs) are skipped and listed in the sequence meta ``argoverse2_cameras_without_extrinsics``.
     - Lidar: two stacked Velodyne VLP-32C units (``up_lidar`` / ``down_lidar``,
       10 Hz). The source sweep is egomotion-compensated to the sweep reference
       timestamp and stored in the egovehicle frame. Real per-point timestamps are
@@ -136,8 +159,9 @@ class Argoverse2Converter4(FileBasedDataConverter):
       pose graph places the cuboids using the active ego trajectory.
 
     The first ego pose's ``city_SE3_egovehicle`` is stored as the static
-    ``world -> world_global`` anchor, so ``world_global`` is the AV2 city frame.
-    This keeps absolute coordinates recoverable for later HD-map alignment.
+    ``world -> world_global`` anchor, so ``world_global`` is the AV2 city frame (``argoverse2_city``).
+    This keeps absolute coordinates recoverable for later HD-map alignment. Poses are extrapolated to the sequence
+    interval at constant velocity over a >= 100 ms baseline (``argoverse2_pose_extrapolation_us``).
     """
 
     def __init__(self, config: Argoverse2Converter4Config) -> None:
@@ -150,6 +174,9 @@ class Argoverse2Converter4(FileBasedDataConverter):
         self._split = config.split
         self._log_id = config.log_id
         self._lidar_model_source = config.lidar_model_source
+        self.rig_origin_mode = config.rig_origin
+        self.rig_origin_offset = config.rig_origin_offset_m
+        self.provenance = converter_provenance(config, converter_name="argoverse2-v4")
 
         self.logger = logging.getLogger(__name__)
 
@@ -209,6 +236,7 @@ class Argoverse2Converter4(FileBasedDataConverter):
         if uncalibrated:
             self.logger.warning(f"Skipping cameras without egovehicle_SE3_sensor extrinsics: {uncalibrated}")
             camera_ids = [c for c in camera_ids if c in ego_se3_sensor]
+        cameras_without_extrinsics = {c: len(list_sensor_timestamps(log_dir, "cameras", c)) for c in uncalibrated}
         lidar_ids = self.get_active_lidar_ids(list(LIDAR_NAMES))
         radar_ids = self.get_active_radar_ids([])  # AV2 has no radar
 
@@ -232,12 +260,39 @@ class Argoverse2Converter4(FileBasedDataConverter):
         seq_start_us = min(all_ts_us)
         seq_end_us = max(all_ts_us)
 
-        # Extend pose timeline to cover the sequence interval, extrapolating with a
-        # constant-velocity assumption so lidar decompensation near the boundaries
-        # has real motion to invert (mirrors the nuScenes converter).
-        T_rig_world_relative, pose_timestamps_us = self._extend_pose_timeline(
-            T_rig_world_relative, pose_timestamps_us, seq_start_us, seq_end_us
+        # Extend the pose timeline to cover the sequence interval at constant velocity (relative motion scaled by
+        # time, over a pose pair >= 100 ms apart: adjacent poses are 2-10 ms apart and amplify their jitter), so
+        # lidar decompensation near the boundaries has real motion to invert.
+        extrapolation_us = [
+            max(0, int(pose_timestamps_us[0]) - seq_start_us),
+            max(0, seq_end_us - int(pose_timestamps_us[-1])),
+        ]
+        if max(extrapolation_us) > POSE_EXTRAPOLATION_WARN_US:
+            self.logger.warning(f"Pose timeline extrapolated by {extrapolation_us} us (start, end)")
+        T_rig_world_relative, pose_timestamps_us = extend_pose_timeline(
+            T_rig_world_relative,
+            pose_timestamps_us,
+            seq_start_us,
+            seq_end_us,
+            min_baseline_us=POSE_EXTRAPOLATION_BASELINE_US,
         )
+
+        # --- Map: city, ground-height QA (no av2 devkit) ------------------------
+        map_dir = log_dir / "map"
+        city = parse_city_code(map_dir)
+        raster = read_ground_height_raster(map_dir)
+        map_qa = map_rig_height(T_ego_city_all, raster) if raster is not None else None
+        if city is None or map_qa is None:
+            self.logger.warning(f"Map: city {city}, ground-height QA {'missing' if map_qa is None else 'ok'}")
+
+        # stored rig frame: the egovehicle frame moved onto the road (re-expressed by the poses writer)
+        rig_origin = load_rig_origin(
+            RIG_ORIGIN_JSON, mode=self.rig_origin_mode, offset_override_m=self.rig_origin_offset
+        )
+        if map_qa is not None and abs(map_qa.median_m + rig_origin.offset_m[2]) > 0.05 and not rig_origin.is_identity:
+            self.logger.warning(
+                f"Map rig height {map_qa.median_m:.3f} m differs from the rig origin offset {rig_origin.offset_m[2]:.3f}"
+            )
 
         sequence_timestamp_interval_us = HalfClosedInterval.from_start_end(seq_start_us, seq_end_us)
 
@@ -263,17 +318,28 @@ class Argoverse2Converter4(FileBasedDataConverter):
                 "source_dataset": "argoverse2",
                 "argoverse2_split": self._split,
                 "argoverse2_log_id": log_id,
+                "argoverse2_city": city,
+                "world_global": "argoverse2:city_frame",
+                "argoverse2_cameras_without_extrinsics": cameras_without_extrinsics,
+                "argoverse2_pose_extrapolation_us": extrapolation_us,
+                "argoverse2_map_rig_height": asdict(map_qa) if map_qa is not None else None,
+                **sequence_meta_extras(
+                    provenance=self.provenance, rig_origin=rig_origin, static_classes=STATIC_CLASSES
+                ),
             },
         )
 
         poses_writer = store_writer.register_component_writer(
-            PosesComponent.Writer,
-            component_instance_name="default",
-            group_name=component_groups.poses_component_group,
-            generic_meta_data={
+            RigOriginPosesWriter,
+            "default",
+            component_groups.poses_component_group,
+            {
                 "calibration_type": "argoverse2:egovehicle_SE3_sensor",
                 "egomotion_type": "argoverse2:city_SE3_egovehicle",
+                "source_rig_frame": "argoverse2:egovehicle",
+                "rig_frame_note": RIG_FRAME_NOTE,
             },
+            rig_origin=rig_origin,
         )
         intrinsics_writer = store_writer.register_component_writer(
             IntrinsicsComponent.Writer,
@@ -328,6 +394,7 @@ class Argoverse2Converter4(FileBasedDataConverter):
             log_dir=log_dir,
             store_writer=store_writer,
             component_groups=component_groups,
+            rig_origin=rig_origin,
         )
 
         # --- Finalize ---------------------------------------------------------
@@ -339,40 +406,6 @@ class Argoverse2Converter4(FileBasedDataConverter):
             with sequence_meta_path.open("w") as f:
                 json.dump(sequence_component_reader.get_sequence_meta().to_dict(), f, indent=2)
             self.logger.info(f"Wrote sequence meta data {str(sequence_meta_path)}")
-
-    # -------------------------------------------------------------------------
-    # Pose timeline
-    # -------------------------------------------------------------------------
-
-    @staticmethod
-    def _extend_pose_timeline(
-        T_rig_world_relative: np.ndarray,
-        pose_timestamps_us: np.ndarray,
-        seq_start_us: int,
-        seq_end_us: int,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Extend the relative pose timeline to cover [seq_start, seq_end].
-
-        Boundaries are extrapolated with a constant-velocity assumption so the
-        first/last lidar sweeps have real ego motion to decompensate against.
-        """
-        if seq_start_us < int(pose_timestamps_us[0]):
-            T_0 = T_rig_world_relative[0]
-            T_1 = T_rig_world_relative[1]
-            T_delta_inv = se3_inverse(T_1) @ T_0
-            T_boundary = (T_0 @ T_delta_inv).astype(np.float32)
-            T_rig_world_relative = np.concatenate([T_boundary[np.newaxis], T_rig_world_relative], axis=0)
-            pose_timestamps_us = np.concatenate([np.array([seq_start_us], dtype=np.uint64), pose_timestamps_us])
-
-        if seq_end_us > int(pose_timestamps_us[-1]):
-            T_n1 = T_rig_world_relative[-2]
-            T_n = T_rig_world_relative[-1]
-            T_delta = se3_inverse(T_n1) @ T_n
-            T_boundary = (T_n @ T_delta).astype(np.float32)
-            T_rig_world_relative = np.concatenate([T_rig_world_relative, T_boundary[np.newaxis]], axis=0)
-            pose_timestamps_us = np.concatenate([pose_timestamps_us, np.array([seq_end_us], dtype=np.uint64)])
-
-        return T_rig_world_relative, pose_timestamps_us
 
     # -------------------------------------------------------------------------
     # Lidar
@@ -419,7 +452,7 @@ class Argoverse2Converter4(FileBasedDataConverter):
                 LidarSensorComponent.Writer,
                 component_instance_name=unit_id,
                 group_name=component_groups.lidar_component_groups.get(unit_id),
-                generic_meta_data={"sensor_model": "Velodyne VLP-32C"},
+                generic_meta_data={"sensor_model": "Velodyne VLP-32C", "per_point_time": LIDAR_PER_POINT_TIME},
             )
             compensators[unit_id] = MotionCompensator.from_sensor_rig(
                 sensor_id=unit_id,
@@ -516,7 +549,7 @@ class Argoverse2Converter4(FileBasedDataConverter):
                 if not mask.any():
                     continue
 
-                xyz_rig = sweep.xyz[mask]  # AV2 egovehicle frame == NCore rig frame
+                xyz_rig = sweep.xyz[mask]  # AV2 egovehicle frame (the source rig frame of every computation)
                 ts_unit = point_ts_us[mask]
                 intensity_unit = sweep.intensity[mask]
 
@@ -584,8 +617,8 @@ class Argoverse2Converter4(FileBasedDataConverter):
     ) -> None:
         """Decode and store all camera frames.
 
-        AV2 imagery is shipped already undistorted, so global shutter is assumed and
-        the stored model is a pinhole with zero distortion coefficients. The original
+        AV2 imagery is shipped already undistorted (AV2 User Guide), so the stored model is a pinhole with zero
+        distortion coefficients; the cameras are global shutter. The original
         lens radial-distortion coefficients ``(k1, k2, k3)`` are preserved per camera
         in the camera component ``generic_meta_data`` (``av2_original_distortion``).
         """
@@ -626,6 +659,7 @@ class Argoverse2Converter4(FileBasedDataConverter):
             )
 
             camera_dir = log_dir / "sensors" / "cameras" / camera_id
+            accounting = FrameAccounting(source_frames=len(cam_ts_ns))
             for ts_ns in tqdm.tqdm(cam_ts_ns, desc=f"Process {camera_id}"):
                 image_path = camera_dir / f"{ts_ns}.jpg"
                 with image_path.open("rb") as f:
@@ -639,6 +673,8 @@ class Argoverse2Converter4(FileBasedDataConverter):
                     generic_data={},
                     generic_meta_data={},
                 )
+                accounting.keep()
+            camera_writer.set_generic_data({}, meta_data={"frame_accounting": accounting.to_meta()})
 
         self.logger.info(f"Processed {len(camera_ids)} cameras")
 
@@ -651,12 +687,13 @@ class Argoverse2Converter4(FileBasedDataConverter):
         log_dir: UPath,
         store_writer: SequenceComponentGroupsWriter,
         component_groups: ComponentGroupAssignments,
+        rig_origin: RigOrigin,
     ) -> None:
         """Decode AV2 3D annotations and store as cuboid track observations.
 
         AV2 cuboids are native to the egovehicle frame at the sweep reference
-        timestamp. We store them in that native frame -- ``rig`` at the sweep
-        timestamp -- without baking in any ego pose. This is lossless and, unlike
+        timestamp. We store them relative to ``rig`` at the sweep timestamp (the egovehicle frame moved by the rig
+        origin, ``rig_origin.cuboid_observations``) without baking in any ego pose. This is lossless and, unlike
         baking the cuboids into a static world frame, keeps the egovehicle motion
         out of the stored coordinates so it remains swappable downstream (a V4
         feature): the pose graph places the cuboids using whatever ego trajectory
@@ -726,7 +763,7 @@ class Argoverse2Converter4(FileBasedDataConverter):
                 CuboidsComponent.Writer,
                 "default",
                 component_groups.cuboid_track_observations_component_group,
-            ).store_observations(cuboid_observations)
+            ).store_observations(rig_origin.cuboid_observations(cuboid_observations))
             self.logger.info(f"Stored {len(cuboid_observations)} cuboid observations")
         else:
             self.logger.info("No mapped cuboid annotations found")
@@ -781,6 +818,7 @@ class Argoverse2Converter4(FileBasedDataConverter):
     help="Lidar model: 'empirical' derives a VLP-32C structured model per unit (model "
     "elements + intrinsics) from the data; 'none' stores raw ray bundles only.",
 )
+@public_converter_options
 @click.pass_context
 def argoverse2_v4(ctx, split, log_id, **kwargs):
     """Argoverse 2 Sensor Dataset conversion (V4 format)"""

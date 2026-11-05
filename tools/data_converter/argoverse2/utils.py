@@ -27,17 +27,25 @@ Reference (sourced from github.com/argoverse/av2-api and the AV2 User Guide):
   stored in the **egovehicle** frame (not the individual sensor frame). The
   feather columns are ``x, y, z, intensity, laser_number, offset_ns``.
   Per-point absolute time is ``sweep_timestamp_ns + offset_ns``.
-- The released imagery is **already undistorted**, so a pinhole model with zero
-  distortion is exact and **global shutter is assumed** on that basis. The
-  original lens radial-distortion coefficients ``(k1, k2, k3)`` are returned by
-  :func:`read_intrinsics` for provenance but are never applied.
+- The released imagery is **already undistorted** ("All camera imagery is provided in an undistorted format", AV2
+  User Guide), so a pinhole model with zero distortion is exact; the nine cameras are **global shutter** ("The nine
+  global shutter cameras are synchronized to the lidar"). The original lens radial-distortion coefficients
+  ``(k1, k2, k3)`` are returned by :func:`read_intrinsics` for provenance but are never applied.
+- The egovehicle frame has its origin at the rear-axle centre at axle height (x forward, y left, z up); the
+  converter stores it moved down onto the road (``rig_origin.json``).
+- ``map/`` holds the vector map (``log_map_archive_*____<CITY>_city_*.json``) and a float16 ground-height raster
+  with its Sim(2) city -> raster transform, read here with numpy and json only (:func:`read_ground_height_raster`).
 - All quaternions are scalar-first ``(qw, qx, qy, qz)``.
 """
 
 from __future__ import annotations
 
+import json
+import math
+import re
+
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Tuple
 
 import numpy as np
 import pyarrow.feather as feather
@@ -70,6 +78,16 @@ def _read_columns(path: UPath) -> Dict[str, np.ndarray]:
 # Argoverse 2 sensor names are already descriptive; we keep them verbatim as the
 # NCore sensor IDs so that any downstream alignment with AV2 map / metadata stays
 # unambiguous.
+
+# Object classes that do not move (validator static_object_drift); values of AV2_CATEGORY_MAP
+STATIC_CLASSES: Tuple[str, ...] = ("barrier", "bollard", "sign", "stop_sign", "traffic_cone")
+
+# Pose extrapolation at the sequence boundaries: velocity from poses at least this far apart (poses are 2-10 ms
+# apart; adjacent pairs amplify their jitter)
+POSE_EXTRAPOLATION_BASELINE_US = 100_000
+POSE_EXTRAPOLATION_WARN_US = 150_000
+
+LIDAR_PER_POINT_TIME = "measured: sweep timestamp + offset_ns"
 
 # All nine global-shutter cameras (7 ring + 2 stereo).
 CAMERA_NAMES: List[str] = [
@@ -229,8 +247,8 @@ def read_intrinsics(
     ``Intrinsics`` dataclass does not even load the ``k1, k2, k3`` columns present
     in the file. Those coefficients describe the *original* lens (for re-distorting
     into the raw frame) and must not be applied to the released images, so an ideal
-    (distortion-free) pinhole is the exact model. Because the released imagery is
-    already undistorted, the cameras are modelled as global shutter.
+    (distortion-free) pinhole is the exact model. The cameras are global shutter: "The nine global shutter cameras
+    are synchronized to the lidar" (AV2 User Guide).
 
     The raw ``k1, k2, k3`` coefficients are returned alongside the pinhole model so
     callers can preserve them as provenance metadata (they are *not* applied to the
@@ -665,3 +683,93 @@ def reconstruct_model_elements(
         col = (col + col_shift) % geometry.n_columns
 
     return np.stack([row, col], axis=1).astype(np.uint16)
+
+
+# --- Map (ground height QA, city) ------------------------------------------------
+
+
+@dataclass(frozen=True)
+class GroundHeightRaster:
+    """AV2 ground-height raster (30 cm cells) and its Sim(2) city -> raster transform"""
+
+    heights_m: np.ndarray  # [H, W] float32 (float16 on disk), NaN where undefined
+    R: np.ndarray  # [2, 2]
+    t: np.ndarray  # [2]
+    s: float  # city metres -> raster pixels
+
+    def height_at(self, xy_city: np.ndarray) -> np.ndarray:
+        """[N] float64 ground heights; NaN outside the raster. As av2 ``get_raster_values_at_coords``: image
+        coordinates ``(xy @ R.T + t) * s`` truncated, row = y, column = x."""
+        xy = np.asarray(xy_city, dtype=np.float64).reshape(-1, 2)
+        uv = (xy @ self.R.T + self.t) * self.s
+        col, row = uv[:, 0].astype(np.int64), uv[:, 1].astype(np.int64)
+        ok = (row >= 0) & (row < self.heights_m.shape[0]) & (col >= 0) & (col < self.heights_m.shape[1])
+        out = np.full(len(xy), np.nan)
+        out[ok] = self.heights_m[row[ok], col[ok]]
+        return out
+
+
+def _single_match(map_dir: UPath, pattern: str) -> Optional[UPath]:
+    if not map_dir.exists():
+        return None
+    matches = [p for p in map_dir.iterdir() if re.fullmatch(pattern, p.name)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def read_ground_height_raster(map_dir: UPath) -> Optional[GroundHeightRaster]:
+    """Exactly one ``*_ground_height_surface____*.npy`` and one ``*___img_Sim2_city.json`` in ``map_dir``, else None.
+    Sim(2) JSON keys: ``R`` (4 values, row-major), ``t`` (2), ``s``."""
+    npy = _single_match(map_dir, r".*_ground_height_surface____.*\.npy")
+    sim2 = _single_match(map_dir, r".*___img_Sim2_city\.json")
+    if npy is None or sim2 is None:
+        return None
+    with npy.open("rb") as f:
+        heights = np.load(f).astype(np.float32)
+    meta = json.loads(sim2.read_text())
+    return GroundHeightRaster(
+        heights_m=heights,
+        R=np.asarray(meta["R"], dtype=np.float64).reshape(2, 2),
+        t=np.asarray(meta["t"], dtype=np.float64).reshape(2),
+        s=float(meta["s"]),
+    )
+
+
+def parse_city_code(map_dir: UPath) -> Optional[str]:
+    """3-letter city code of ``log_map_archive_*____<CITY>_city_<id>[_from_<id>_zvals].json`` (2 of the 850 annotated
+    logs carry the ``_from_..._zvals`` suffix); None without a single match"""
+    path = _single_match(map_dir, r"log_map_archive_.*____[A-Z]{3}_city_\d+(_from_\d+_zvals)?\.json")
+    if path is None:
+        return None
+    match = re.search(r"____([A-Z]{3})_city_", path.name)
+    return match.group(1) if match else None
+
+
+def float16_step_m(value_m: float) -> float:
+    """Spacing of float16 numbers at ``|value_m|``: 2 ** (floor(log2|v|) - 10) in the normal range"""
+    v = abs(float(value_m))
+    if v < 2.0**-14:
+        return 2.0**-24
+    return 2.0 ** (math.floor(math.log2(v)) - 10)
+
+
+@dataclass(frozen=True)
+class MapRigHeight:
+    """Height of the egovehicle origin above the map ground over a log's poses"""
+
+    median_m: float
+    p10_m: float
+    p90_m: float
+    samples: int
+    float16_step_m: float
+
+
+def map_rig_height(T_city_ego: np.ndarray, raster: GroundHeightRaster, min_samples: int = 50) -> Optional[MapRigHeight]:
+    """Per pose: city z of the egovehicle origin minus the ground height at its x, y; NaN samples dropped"""
+    p = np.asarray(T_city_ego, dtype=np.float64).reshape(-1, 4, 4)[:, :3, 3]
+    ground = raster.height_at(p[:, :2])
+    ok = np.isfinite(ground)
+    if int(ok.sum()) < min_samples:
+        return None
+    d = p[ok, 2] - ground[ok]
+    p10, p50, p90 = (float(x) for x in np.percentile(d, [10, 50, 90]))
+    return MapRigHeight(p50, p10, p90, int(ok.sum()), float16_step_m(float(np.median(ground[ok]))))

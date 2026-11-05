@@ -34,11 +34,10 @@ Camera Sensors
 Some logs (38 of the 850 annotated train / val logs) ship stereo images without stereo extrinsics; their
 stereo cameras are skipped.
 
-The released imagery for all nine cameras is already undistorted -- the official
-av2 devkit projects with the intrinsic matrix ``K`` only and does not load the
-distortion columns -- so camera intrinsics are stored using
-:class:`~ncore.data.IdealPinholeCameraModelParameters`. Because the imagery is
-already undistorted, **global shutter is assumed** (``ShutterType.GLOBAL``). The
+The released imagery for all nine cameras is undistorted ("All camera imagery is provided in an undistorted
+format", AV2 User Guide; the official av2 devkit projects with the intrinsic matrix ``K`` only), so camera
+intrinsics are stored using :class:`~ncore.data.IdealPinholeCameraModelParameters`. The nine cameras are global
+shutter (``ShutterType.GLOBAL``), synchronized to the lidar. The
 ``k1, k2, k3`` coefficients present in ``intrinsics.feather`` describe the
 original lens (for re-distorting into the raw frame) and are intentionally not
 applied to the released images; they are preserved per camera in the camera
@@ -102,9 +101,11 @@ to yaw). The ``track_uuid`` is used as the track ID.
 Coordinate Frames
 ^^^^^^^^^^^^^^^^^
 
-The first ego pose's ``city_SE3_egovehicle`` is stored as the static
+The rig is the Argoverse 2 egovehicle frame (rear-axle centre at axle height) moved straight down onto the road
+by the dataset constant of ``tools/data_converter/argoverse2/rig_origin.json``, recorded in the sequence meta
+``rig_origin``. The first ego pose's ``city_SE3_egovehicle`` is stored as the static
 ``world -> world_global`` pose, so ``world_global`` is the Argoverse 2 city
-frame. All absolute city coordinates remain recoverable for later alignment
+frame (``argoverse2_city``). All absolute city coordinates remain recoverable for later alignment
 with the Argoverse 2 HD map (which the converter does not export).
 
 Usage

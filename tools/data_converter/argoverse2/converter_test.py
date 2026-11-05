@@ -26,11 +26,12 @@ import os
 import tempfile
 import unittest
 
-from typing import Literal, cast
+from typing import Any, Dict, Literal, cast
 
 import numpy as np
 
 from parameterized import parameterized_class
+from scipy.spatial.transform import Rotation
 from upath import UPath
 
 from ncore.impl.data import nodes
@@ -39,6 +40,7 @@ from ncore.impl.data.types import (
     RowOffsetStructuredSpinningLidarModelParameters,
     ShutterType,
 )
+from ncore.impl.data.v4.compat import SequenceLoaderV4
 from ncore.impl.data.v4.components import (
     CameraSensorComponent,
     CuboidsComponent,
@@ -48,8 +50,59 @@ from ncore.impl.data.v4.components import (
     RadarSensorComponent,
     SequenceComponentGroupsReader,
 )
-from tools.data_converter.argoverse2.converter import Argoverse2Converter4, Argoverse2Converter4Config
-from tools.data_converter.argoverse2.utils import CAMERA_NAMES, LIDAR_NAMES, list_log_ids
+from tools.data_converter.argoverse2.converter import RIG_ORIGIN_JSON, Argoverse2Converter4, Argoverse2Converter4Config
+from tools.data_converter.argoverse2.utils import (
+    CAMERA_NAMES,
+    LIDAR_NAMES,
+    STATIC_CLASSES,
+    list_log_ids,
+    list_sensor_timestamps,
+    read_annotations,
+    read_city_se3_ego,
+    read_ego_se3_sensor,
+)
+from tools.data_converter.converter_test_utils import (
+    pose_invariance_problems,
+    rig_origin_metadata_problems,
+    road_height_status,
+    sequence_generic_meta,
+    sequence_meta_path,
+)
+from tools.data_converter.converter_utils import load_rig_origin
+from tools.data_converter.validate_sequence import PASS
+
+
+def _convert(av2_dir: str, output_dir: str, split: str, log_id: str, **overrides: Any) -> str:
+    kwargs: Dict[str, Any] = dict(
+        root_dir=av2_dir,
+        output_dir=output_dir,
+        no_cameras=False,
+        camera_ids=None,
+        no_lidars=False,
+        lidar_ids=None,
+        no_radars=False,
+        radar_ids=None,
+        verbose=False,
+        debug=False,
+        debug_port=5678,
+        split=split,
+        log_id=log_id,
+        store_type="itar",
+        zarr_format=2,
+        component_group_profile="separate-sensors",
+        store_sequence_meta=True,
+    )
+    kwargs.update(overrides)
+    Argoverse2Converter4.convert(Argoverse2Converter4Config(**kwargs))
+    return sequence_meta_path(output_dir, log_id)
+
+
+def _json(meta: Any) -> Dict[str, Any]:
+    return cast(Dict[str, Any], meta)
+
+
+def _rotation_deg(R_a: np.ndarray, R_b: np.ndarray) -> np.ndarray:
+    return np.degrees(Rotation.from_matrix(np.einsum("nji,njk->nik", R_a, R_b)).magnitude())
 
 
 @parameterized_class(
@@ -76,7 +129,8 @@ class TestArgoverse2Converter(unittest.TestCase):
 
         log_ids = list_log_ids(UPath(cls.av2_dir) / cls.split)
         assert log_ids, f"No logs found under {cls.av2_dir}/{cls.split}"
-        cls.log_id = log_ids[0]
+        cls.log_id = os.environ.get("AV2_LOG", log_ids[0])
+        cls.log_dir = UPath(cls.av2_dir) / cls.split / cls.log_id
 
         cls._tempdir = tempfile.TemporaryDirectory(prefix="argoverse2_test_")
         cls.output_dir = cls._tempdir.name
@@ -108,7 +162,11 @@ class TestArgoverse2Converter(unittest.TestCase):
 
         meta_files = list(cls.seq_dir.glob("*.json"))
         assert len(meta_files) == 1, f"Expected 1 meta JSON, found {len(meta_files)}"
+        cls.meta = str(meta_files[0])
         cls.reader = SequenceComponentGroupsReader([meta_files[0]])
+        cls.loader = SequenceLoaderV4(cls.reader, "default")
+        cls.h = -load_rig_origin(RIG_ORIGIN_JSON, mode="dataset").offset_m[2]
+        cls.sequence_meta = sequence_generic_meta(cls.meta)
 
     @classmethod
     def tearDownClass(cls):
@@ -153,8 +211,12 @@ class TestArgoverse2Converter(unittest.TestCase):
     # --- Cameras --------------------------------------------------------------
 
     def test_nine_cameras_exist(self):
+        """9 cameras minus those without extrinsics (stereo pair of 38 logs)"""
         camera_readers = self.reader.open_component_readers(CameraSensorComponent.Reader)
-        self.assertEqual(set(camera_readers.keys()), set(CAMERA_NAMES))
+        missing = self.sequence_meta["argoverse2_cameras_without_extrinsics"]
+        self.assertEqual(set(camera_readers.keys()), set(CAMERA_NAMES) - set(missing))
+        for camera_id, count in missing.items():
+            self.assertEqual(count, len(list_sensor_timestamps(self.log_dir, "cameras", camera_id)))
         for cam_id, cam_reader in camera_readers.items():
             self.assertGreater(cam_reader.frames_count, 0, f"{cam_id} should have frames")
 
@@ -378,3 +440,94 @@ class TestArgoverse2Converter(unittest.TestCase):
         self.assertGreater(
             n_inside, 50, f"only {n_inside} lidar points inside any cuboid -- likely a frame/timestamp shift"
         )
+
+    # --- Rig origin (COM) and AV2 metadata --------------------------------------
+
+    def _itar_only(self) -> None:
+        if (self.store_type, self.zarr_format) != ("itar", 2):
+            self.skipTest("run once (itar, zarr 2)")
+
+    def test_rig_origin_on_road(self):
+        self._itar_only()
+        status, message = road_height_status(self.meta)
+        self.assertEqual(status, PASS, message)
+
+    def test_rig_origin_metadata(self):
+        expected = load_rig_origin(RIG_ORIGIN_JSON, mode="dataset").offset_m
+        self.assertEqual(rig_origin_metadata_problems(self.meta, expected), [])
+
+    def test_pose_invariance_to_rig_origin(self):
+        self._itar_only()
+        source = _convert(str(self.av2_dir), f"{self.output_dir}/source", self.split, self.log_id, rig_origin="source")
+        self.assertEqual(pose_invariance_problems(source, self.meta), [])
+
+    def test_extrinsics_are_egovehicle_lowered(self):
+        raw = read_ego_se3_sensor(self.log_dir)
+        static = dict(list(self.reader.open_component_readers(PosesComponent.Reader).values())[0].get_static_poses())
+        for sensor_id in list(self.loader.camera_ids) + list(self.loader.lidar_ids):
+            T = static[(sensor_id, "rig")].astype(np.float64)
+            np.testing.assert_allclose(T[:3, :3], raw[sensor_id][:3, :3], atol=1e-6, err_msg=sensor_id)
+            np.testing.assert_allclose(
+                T[:3, 3], raw[sensor_id][:3, 3] + [0.0, 0.0, self.h], atol=1e-5, err_msg=sensor_id
+            )
+
+    def test_cuboids_are_egovehicle_lowered(self):
+        cols = read_annotations(self.log_dir)
+        stored = {
+            (o.track_id, int(o.timestamp_us)): o
+            for o in list(self.reader.open_component_readers(CuboidsComponent.Reader).values())[0].get_observations()
+        }
+        checked = 0
+        for i in range(min(500, len(cols["track_uuid"]))):
+            key = (str(cols["track_uuid"][i]), int(cols["timestamp_ns"][i]) // 1000)
+            if key not in stored:
+                continue
+            expected = [float(cols["tx_m"][i]), float(cols["ty_m"][i]), float(cols["tz_m"][i]) + self.h]
+            np.testing.assert_allclose(stored[key].bbox3.centroid, expected, atol=3e-5)
+            checked += 1
+        # most annotations are stored (only unmapped classes / boxes outside the interval are not)
+        self.assertGreater(checked, 0.5 * min(500, len(cols["track_uuid"])))
+
+    def test_sensor_world_global_matches_raw_city_poses(self):
+        """T_sensor_world_global = raw city_SE3_egovehicle(t) @ egovehicle_SE3_sensor at camera frames / sweep starts"""
+        ts_ns, T_city_ego = read_city_se3_ego(self.log_dir)
+        pose_us = np.asarray(ts_ns, dtype=np.int64) // 1000
+        raw = read_ego_se3_sensor(self.log_dir)
+        sweeps = list_sensor_timestamps(self.log_dir, "lidar")
+        checks = [
+            ("ring_front_center", list_sensor_timestamps(self.log_dir, "cameras", "ring_front_center")),
+            ("up_lidar", [sweeps[i] for i in np.linspace(0, len(sweeps) - 1, 20).astype(int)]),
+        ]
+        for sensor_id, times_ns in checks:
+            t_us = np.asarray(times_ns, dtype=np.int64) // 1000
+            idx = np.minimum(np.searchsorted(pose_us, t_us), len(pose_us) - 1)
+            ok = pose_us[idx] == t_us
+            self.assertGreater(int(ok.sum()), 0, sensor_id)
+            expected = T_city_ego[idx[ok]] @ raw[sensor_id]
+            stored = np.asarray(
+                self.loader.pose_graph.evaluate_poses(sensor_id, "world_global", t_us[ok].astype(np.uint64)),
+                dtype=np.float64,
+            ).reshape(-1, 4, 4)
+            self.assertLess(float(np.abs(stored[:, :3, 3] - expected[:, :3, 3]).max()), 1e-3, sensor_id)
+            self.assertLess(float(_rotation_deg(stored[:, :3, :3], expected[:, :3, :3]).max()), 0.01, sensor_id)
+
+    def test_frame_and_timing_metadata(self):
+        for camera_id, reader in self.reader.open_component_readers(CameraSensorComponent.Reader).items():
+            accounting = _json(reader.generic_meta_data)["frame_accounting"]
+            self.assertEqual(accounting["kept"], accounting["source_frames"], camera_id)
+            self.assertEqual(accounting["kept"], reader.frames_count, camera_id)
+        for lidar_id, reader in self.reader.open_component_readers(LidarSensorComponent.Reader).items():
+            self.assertTrue(str(_json(reader.generic_meta_data)["per_point_time"]).startswith("measured"), lidar_id)
+        self.assertEqual(self.sequence_meta["static_classes"], list(STATIC_CLASSES))
+
+    def test_city_and_world_global_metadata(self):
+        self.assertEqual(self.sequence_meta["world_global"], "argoverse2:city_frame")
+        self.assertIn(self.sequence_meta["argoverse2_city"], {"ATX", "DTW", "MIA", "PAO", "PIT", "WDC"})
+        qa = self.sequence_meta["argoverse2_map_rig_height"]
+        self.assertIsNotNone(qa, "every AV2 log ships map/ with a ground-height raster")
+        self.assertLess(abs(qa["median_m"] - self.h), 0.1)
+
+    def test_pose_extrapolation_metadata(self):
+        spans = self.sequence_meta["argoverse2_pose_extrapolation_us"]
+        self.assertEqual(len(spans), 2)
+        self.assertTrue(all(0 <= s <= 150_000 for s in spans), spans)
