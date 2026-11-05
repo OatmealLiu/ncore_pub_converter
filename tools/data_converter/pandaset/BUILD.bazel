@@ -26,6 +26,7 @@ py_library(
     deps = [
         requirement("numpy"),
         requirement("pandas"),
+        requirement("pillow"),
         requirement("scipy"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
@@ -39,12 +40,15 @@ py_library(
     srcs = [
         "converter.py",
     ],
+    data = ["rig_origin.json"],
     # used by //tools/data_converter:smoke_test
     visibility = ["//tools/data_converter:__pkg__"],
     deps = [
         ":pylib_utils",
         requirement("click"),
         requirement("numpy"),
+        requirement("pandas"),
+        requirement("pillow"),
         requirement("tqdm"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
@@ -66,6 +70,21 @@ alias(
     actual = ":convert",
 )
 
+# Read-only raw-data survey: camera repeats, cuboid timing, PandarGT windows, semseg road plane
+py_binary(
+    name = "survey",
+    srcs = ["survey.py"],
+    main = "survey.py",
+    deps = [
+        ":pylib_utils",
+        requirement("click"),
+        requirement("numpy"),
+        requirement("pandas"),
+        requirement("pillow"),
+        requirement("universal_pathlib"),
+    ],
+)
+
 # Integration test for the PandaSet converter (requires PANDASET_DIR env var)
 pytest_test(
     name = "pytest_converter",
@@ -77,8 +96,12 @@ pytest_test(
         ":pylib",
         requirement("numpy"),
         requirement("parameterized"),
+        requirement("scipy"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
+        "//tools/data_converter:pylib_converter_test_utils",
+        "//tools/data_converter:pylib_converter_utils",
+        "//tools/data_converter:pylib_validate_sequence",
     ],
 )
 
@@ -89,8 +112,11 @@ pytest_test(
     python_versions = ["3.11"],
     deps = [
         ":pylib_utils",
+        "//ncore:pylib",
+        "//tools/data_converter:pylib_converter_utils",
         requirement("numpy"),
         requirement("pandas"),
+        requirement("pillow"),
         requirement("scipy"),
     ],
 )

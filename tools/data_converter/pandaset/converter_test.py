@@ -17,14 +17,17 @@
 
 Requires the PANDASET_DIR environment variable pointing to a PandaSet root directory containing
 sequence folders (``001``, ``002``, ...). Set PANDASET_SEQUENCE to choose the sequence (default: the
-first one found).
+first one found); run it on 001 (no repeated camera frames) and 054 (sparse cameras).
+
+The ``itar`` run also converts the sequence with ``--rig-origin source`` (pose invariance).
 """
 
+import dataclasses
 import os
 import tempfile
 import unittest
 
-from typing import Literal, cast
+from typing import Any, Dict, List, Literal, cast
 
 import numpy as np
 
@@ -43,16 +46,53 @@ from ncore.impl.data.v4.components import (
     PosesComponent,
     SequenceComponentGroupsReader,
 )
-from tools.data_converter.pandaset.converter import PandasetConverter4, PandasetConverter4Config
+from tools.data_converter.converter_test_utils import (
+    pose_invariance_problems,
+    rig_origin_metadata_problems,
+    road_height_status,
+    sequence_generic_meta,
+    sequence_meta_path,
+)
+from tools.data_converter.converter_utils import FRAME_DROP_REASONS, RigOrigin, load_rig_origin
+from tools.data_converter.pandaset.converter import RIG_ORIGIN_JSON, PandasetConverter4, PandasetConverter4Config
 from tools.data_converter.pandaset.utils import (
     CAMERA_MAP,
     LIDAR_MAP,
+    T_POSE_RIG,
     list_sequences,
+    pandargt_rows_fingerprint,
     pose_from_json,
-    read_camera_stream,
     read_json,
     read_pickle_gz,
+    select_cuboids,
 )
+from tools.data_converter.validate_sequence import PASS
+
+
+def _convert(pandaset_dir: str, output_dir: str, sequence_id: str, **overrides: Any) -> str:
+    """Convert one sequence; returns its sequence meta path"""
+    kwargs: Dict[str, Any] = dict(
+        root_dir=pandaset_dir,
+        output_dir=output_dir,
+        no_cameras=False,
+        camera_ids=None,
+        no_lidars=False,
+        lidar_ids=None,
+        no_radars=False,
+        radar_ids=None,
+        verbose=False,
+        debug=False,
+        debug_port=5678,
+        sequence_ids=(sequence_id,),
+    )
+    kwargs.update(overrides)
+    PandasetConverter4.convert(PandasetConverter4Config(**kwargs))
+    return sequence_meta_path(output_dir, sequence_id)
+
+
+def _json(meta: Any) -> Dict[str, Any]:
+    """Generic metadata as a plain dict"""
+    return cast(Dict[str, Any], meta)
 
 
 @parameterized_class(
@@ -76,26 +116,14 @@ class TestPandasetConverter(unittest.TestCase):
         cls._tempdir = tempfile.TemporaryDirectory(prefix="pandaset_test_")
         cls.output_dir = cls._tempdir.name
 
-        config = PandasetConverter4Config(
-            root_dir=cls.pandaset_dir,
-            output_dir=cls.output_dir,
-            no_cameras=False,
-            camera_ids=None,
-            no_lidars=False,
-            lidar_ids=None,
-            no_radars=False,
-            radar_ids=None,
-            verbose=False,
-            debug=False,
-            debug_port=5678,
-            sequence_ids=(cls.sequence_id,),
+        cls.meta = _convert(
+            cls.pandaset_dir,
+            cls.output_dir,
+            cls.sequence_id,
             store_type=cls.store_type,
             zarr_format=cls.zarr_format,
         )
-        PandasetConverter4.convert(config)
-
-        meta = UPath(cls.output_dir) / cls.sequence_id / f"{cls.sequence_id}.json"
-        cls.reader = SequenceComponentGroupsReader([meta])
+        cls.reader = SequenceComponentGroupsReader([UPath(cls.meta)])
         cls.poses = list(cls.reader.open_component_readers(PosesComponent.Reader).values())[0]
         cls.static = dict(cls.poses.get_static_poses())
         cls.T_rig_world, cls.pose_ts = cls.poses.get_dynamic_pose("rig", "world")
@@ -104,6 +132,13 @@ class TestPandasetConverter(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls._tempdir.cleanup()
+
+    def _extra_conversion(self, name: str, **overrides: Any) -> str:
+        """Additional conversion of the test sequence (itar run only)"""
+        if self.store_type != "itar":
+            self.skipTest("additional conversions run with the itar store only")
+        overrides = {"store_type": self.store_type, "zarr_format": self.zarr_format, **overrides}
+        return _convert(str(self.pandaset_dir), f"{self.output_dir}/{name}", self.sequence_id, **overrides)
 
     def _rig_to_pandaset_world(self, timestamps_us: np.ndarray) -> np.ndarray:
         """rig -> PandaSet world poses at the given timestamps."""
@@ -142,16 +177,47 @@ class TestPandasetConverter(unittest.TestCase):
             self.assertIsInstance(params, IdealPinholeCameraModelParameters)
             self.assertEqual(cast(IdealPinholeCameraModelParameters, params).shutter_type, ShutterType.GLOBAL)
 
+    def test_camera_frame_accounting(self):
+        """Every source frame accounted for; stored times strictly increasing, on the trigger grid or recovered."""
+        t_L = np.rint(np.array(read_json(self.seq_dir / "lidar" / "timestamps.json")) * 1e6).astype(np.int64)
+        for cam_id, reader in self.reader.open_component_readers(CameraSensorComponent.Reader).items():
+            meta = _json(reader.generic_meta_data)
+            accounting, detail = meta["frame_accounting"], meta["pandaset_camera_frames"]
+            self.assertEqual(accounting["source_frames"], len(t_L), cam_id)
+            self.assertEqual(accounting["kept"] + sum(accounting["dropped"].values()), accounting["source_frames"])
+            self.assertEqual(accounting["kept"], reader.frames_count, cam_id)
+            self.assertTrue(set(accounting["dropped"]) <= set(FRAME_DROP_REASONS), cam_id)
+            ends = reader.frames_timestamps_us[:, 1].astype(np.int64)
+            self.assertTrue(np.all(np.diff(ends) > 0), cam_id)
+            trigger = detail["trigger"]
+            for t in ends.tolist():
+                source = _json(reader.get_frame_generic_meta_data(t))["timestamp_source"]
+                if source == "recovered_trigger" or not trigger["ok"]:
+                    continue
+                residual = np.abs(t - (t_L + trigger["offset_us"])).min()
+                self.assertLessEqual(residual, trigger["tolerance_us"], f"{cam_id} frame at {t} off the trigger grid")
+
     def test_camera_poses_match_pandaset(self):
-        """rig trajectory @ static extrinsic reproduces PandaSet's own camera world poses."""
-        for cam_id, cam_name in CAMERA_MAP.items():
-            stream = read_camera_stream(self.seq_dir, cam_name)
-            inside = (stream.timestamps_us >= self.pose_ts[0]) & (stream.timestamps_us <= self.pose_ts[-1])
-            T_world_cam = self._rig_to_pandaset_world(stream.timestamps_us[inside]) @ self.static[(cam_id, "rig")]
-            dt = np.linalg.norm(T_world_cam[:, :3, 3] - stream.T_world_camera[inside][:, :3, 3], axis=1)
-            R_err = Rotation.from_matrix(
-                np.einsum("nji,njk->nik", T_world_cam[:, :3, :3], stream.T_world_camera[inside][:, :3, :3])
-            )
+        """rig trajectory @ static extrinsic reproduces PandaSet's own camera world poses (PandaSet-timed frames;
+        the pose of the member whose index is the capture's sweep, else of the first member)."""
+        t_L = np.rint(np.array(read_json(self.seq_dir / "lidar" / "timestamps.json")) * 1e6).astype(np.int64)
+        for cam_id, reader in self.reader.open_component_readers(CameraSensorComponent.Reader).items():
+            poses = read_json(self.seq_dir / "camera" / CAMERA_MAP[cam_id] / "poses.json")
+            offset_us = _json(reader.generic_meta_data)["pandaset_camera_frames"]["trigger"]["offset_us"]
+            times, T_source = [], []
+            for t in reader.frames_timestamps_us[:, 1].astype(np.int64).tolist():
+                frame_meta = _json(reader.get_frame_generic_meta_data(t))
+                if frame_meta["timestamp_source"] != "pandaset" or not (self.pose_ts[0] <= t <= self.pose_ts[-1]):
+                    continue
+                members: List[int] = list(frame_meta["pandaset_source_indices"])
+                sweep = int(np.abs(t - (t_L + offset_us)).argmin())
+                times.append(t)
+                T_source.append(pose_from_json(poses[sweep if sweep in members else members[0]]))
+            self.assertGreater(len(times), 0, cam_id)
+            T_world_cam = self._rig_to_pandaset_world(np.array(times, dtype=np.uint64)) @ self.static[(cam_id, "rig")]
+            T_ps = np.stack(T_source)
+            dt = np.linalg.norm(T_world_cam[:, :3, 3] - T_ps[:, :3, 3], axis=1)
+            R_err = Rotation.from_matrix(np.einsum("nji,njk->nik", T_world_cam[:, :3, :3], T_ps[:, :3, :3]))
             dR = np.degrees(np.linalg.norm(R_err.as_rotvec(), axis=1))
             self.assertLess(float(np.median(dt)), 0.05, f"{cam_id}: median position error {np.median(dt):.3f} m")
             self.assertLess(float(np.median(dR)), 0.5, f"{cam_id}: median rotation error {np.median(dR):.2f} deg")
@@ -190,6 +256,19 @@ class TestPandasetConverter(unittest.TestCase):
                 float(np.percentile(err, 99)), 0.01, f"{lidar_id}: p99 round-trip error {np.percentile(err, 99):.4f} m"
             )
 
+    def test_lidar_frame_accounting(self):
+        """Both LiDARs account for every source frame; skipped lidar_front frames are listed with a reason."""
+        for lidar_id, reader in self.reader.open_component_readers(LidarSensorComponent.Reader).items():
+            meta = _json(reader.generic_meta_data)
+            accounting = meta["frame_accounting"]
+            self.assertEqual(accounting["kept"] + sum(accounting["dropped"].values()), accounting["source_frames"])
+            self.assertEqual(accounting["kept"], reader.frames_count, lidar_id)
+            skipped = meta.get("skipped_frames", [])
+            self.assertEqual(len(skipped), sum(accounting["dropped"].values()), lidar_id)
+            for entry in skipped:
+                self.assertIn(entry["reason"], ("duplicate_window", "non_monotonic_window", "outside_interval"))
+            self.assertIn("measured", meta["per_point_time"])
+
     def test_lidar_semseg_aligned(self):
         if not (self.seq_dir / "annotations" / "semseg" / "classes.json").exists():
             self.skipTest("sequence without semseg")
@@ -210,8 +289,11 @@ class TestPandasetConverter(unittest.TestCase):
         self.assertTrue(all(o.reference_frame_id == "world_global" for o in observations))
 
         frame = 40
-        lidar_ts = int(np.rint(read_json(self.seq_dir / "lidar" / "timestamps.json")[frame] * 1e6))
-        cars = [o for o in observations if o.timestamp_us == lidar_ts and o.class_id == "car"]
+        t_L = np.rint(np.array(read_json(self.seq_dir / "lidar" / "timestamps.json")) * 1e6).astype(np.int64)
+        lidar_ts = int(t_L[frame])
+        # The frame's boxes: stamped at t_L (lidar-frame) or at their capture time in [t_L - 105 ms, t_L + 5 ms]
+        lo, hi = int(t_L[frame - 1]) + 5_000, lidar_ts + 5_000
+        cars = [o for o in observations if lo < o.timestamp_us <= hi and o.class_id == "car"]
         self.assertGreater(len(cars), 0)
 
         # Many annotated parked cars are far away / occluded; judge the boxes on the ones near the ego.
@@ -227,12 +309,83 @@ class TestPandasetConverter(unittest.TestCase):
         occupied = int((inside.sum(axis=0) > 5).sum())
         self.assertGreater(occupied / len(cars), 0.7, f"only {occupied}/{len(cars)} near cars contain >5 points")
 
+    def test_cuboid_capture_times(self):
+        """``--cuboid-time capture`` (the default): Pandar64 boxes stamped within [t_L - 105 ms, t_L + 5 ms], PandarGT
+        boxes within their sweep window +- 5 ms; boxes of a lidar whose sweep repeats the previous frame's are dropped;
+        every track's stamps strictly increase in frame (storage) order."""
+        default = {f.name: f.default for f in dataclasses.fields(PandasetConverter4Config)}["cuboid_time"]
+        if default == "capture":
+            meta_path = self.meta
+        else:
+            meta_path = self._extra_conversion("capture", cuboid_time="capture", no_cameras=True, no_lidars=True)
+        cuboids = list(
+            SequenceComponentGroupsReader([UPath(meta_path)]).open_component_readers(CuboidsComponent.Reader).values()
+        )[0]
+        meta = _json(cuboids.generic_meta_data)["cuboid_time"]
+        self.assertEqual(meta["mode"], "capture")
+        stamps: Dict[str, List[int]] = {}  # in storage order
+        for o in cuboids.get_observations():
+            self.assertEqual(o.timestamp_us, o.reference_frame_timestamp_us)
+            stamps.setdefault(o.track_id, []).append(int(o.timestamp_us))
+        self.assertEqual(sum(meta["sources"].values()), sum(len(v) for v in stamps.values()))
+        for uuid, ts in stamps.items():
+            self.assertTrue(all(b > a for a, b in zip(ts, ts[1:])), f"{uuid}: stamps not strictly increasing {ts}")
+
+        t_L = np.rint(np.array(read_json(self.seq_dir / "lidar" / "timestamps.json")) * 1e6).astype(np.int64)
+        expected: Dict[str, List[Any]] = {}  # uuid -> [window] in frame order
+        dropped = 0
+        previous: Dict[int, Any] = {}
+        for k, t in enumerate(t_L.tolist()):
+            path = self.seq_dir / "annotations" / "cuboids" / f"{k:02d}.pkl.gz"
+            if not path.exists():
+                continue
+            rows = select_cuboids(read_pickle_gz(path), True)
+            if not len(rows):
+                continue
+            lidar = read_pickle_gz(self.seq_dir / "lidar" / f"{k:02d}.pkl.gz")
+            repeated = set()
+            for d in (0, 1):
+                fp = pandargt_rows_fingerprint(lidar[lidar["d"] == d])
+                if fp[0] and previous.get(d) == (k - 1, fp):
+                    repeated.add(d)
+                previous[d] = (k, fp)
+            gt_t = lidar[lidar["d"] == 1]["t"].to_numpy()
+            gt_window = (round(gt_t.min() * 1e6), round(gt_t.max() * 1e6)) if len(gt_t) else (t, t)
+            for uuid, sensor in zip(rows["uuid"].astype(str), rows["cuboids.sensor_id"]):
+                if (1 if sensor == 1 else 0) in repeated:
+                    dropped += 1
+                    continue
+                window = (gt_window[0] - 5_000, gt_window[1] + 5_000) if sensor == 1 else (t - 105_000, t + 5_000)
+                expected.setdefault(uuid, []).append(window)
+        self.assertEqual(meta["dropped_repeated_sweep"]["boxes"] > 0, dropped > 0)
+        for uuid, windows in expected.items():
+            if uuid not in stamps:  # unmapped label
+                continue
+            self.assertEqual(len(stamps[uuid]), len(windows), uuid)
+            for stamp, (lo, hi) in zip(stamps[uuid], windows):
+                self.assertTrue(lo <= stamp <= hi, f"{uuid}: stamp {stamp} outside [{lo}, {hi}]")
+
     def test_vehicle_pose_is_pandaset_pose(self):
-        """The rig trajectory is PandaSet's lidar/poses.json (re-axed)."""
+        """The rig trajectory is PandaSet's lidar/poses.json (re-axed), moved by the rig origin."""
         lidar_ts = np.rint(np.array(read_json(self.seq_dir / "lidar" / "timestamps.json")) * 1e6).astype(np.uint64)
         T_ps = np.stack([pose_from_json(e) for e in read_json(self.seq_dir / "lidar" / "poses.json")])
+        T_rig_source = RigOrigin.from_meta(sequence_generic_meta(self.meta)["rig_origin"]).T_rig_source
         T = self._rig_to_pandaset_world(lidar_ts)
-        np.testing.assert_allclose(T[:, :3, 3], T_ps[:, :3, 3], atol=1e-3)
+        np.testing.assert_allclose(T[:, :3, 3], (T_ps @ T_POSE_RIG @ T_rig_source)[:, :3, 3], atol=1e-3)
+
+    # --- Rig origin (COM) -----------------------------------------------------
+
+    def test_rig_origin_on_road(self):
+        status, message = road_height_status(self.meta)
+        self.assertEqual(status, PASS, message)
+
+    def test_rig_origin_metadata(self):
+        expected = load_rig_origin(RIG_ORIGIN_JSON, mode="dataset").offset_m
+        self.assertEqual(rig_origin_metadata_problems(self.meta, expected), [])
+
+    def test_pose_invariance_to_rig_origin(self):
+        source_meta = self._extra_conversion("source", rig_origin="source")
+        self.assertEqual(pose_invariance_problems(source_meta, self.meta), [])
 
 
 if __name__ == "__main__":

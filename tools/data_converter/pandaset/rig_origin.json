@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "dataset": "pandaset",
+  "source_frame": "pandaset:vehicle_pose",
+  "definition": "road plane below the PandaSet vehicle pose origin (lidar/poses.json, re-axed x forward, y left, z up); x, y kept",
+  "method": "dataset_constant",
+  "offset_m": [
+    0.0,
+    0.0,
+    -0.31
+  ],
+  "rotation_xyz_deg": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "nominal": {
+    "road_depth_m": 0.33,
+    "source": "spec 06 PS-R6 default (probe 054: fused plane -0.321, semseg plane -0.296); provisional until measure_rig_origin over all 103 sequences"
+  },
+  "measurement": {
+    "tool": "measure_rig_origin (fused capture-time LiDAR road plane, 4-15 m ring, validator estimate_road_plane)",
+    "date": "2026-11-05",
+    "input_root": "/lustre/fs12/portfolios/nvr/projects/nvr_dvl_research/users/mingxuanl/datasets/ncoreV4/pandaset",
+    "sequences": 103,
+    "road_frames": 12,
+    "road_z_median_m": -0.306,
+    "road_z_iqr_m": 0.038,
+    "road_z_p10_p90_m": [
+      -0.342,
+      -0.266
+    ],
+    "rule_met": true,
+    "cross_check": "PandaSet semseg road plane 3-15 m (76 sequences): median difference to COM -0.007 m",
+    "measured_with_commit": "e820495204",
+    "decision": "-0.31 m meets the dataset-constant rule (n 103, IQR 0.038 m); confirmed in the round-1 review (D1, 2026-11-05)."
+  },
+  "vehicle": null
+}

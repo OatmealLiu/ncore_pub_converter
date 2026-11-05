@@ -18,17 +18,22 @@ frame; it has no radar.
 
 Ego Poses
 ^^^^^^^^^
-``lidar/poses.json`` is the *vehicle* pose (x right, y forward, z up, origin about 0.25 m above the
-road), not the Pandar64 pose. It is re-axed to the NCore rig (x forward, y left, z up). The first rig
-pose is stored as the static ``world -> world_global`` pose, so ``world_global`` is the PandaSet
-sequence world frame. The raw GPS is kept as poses generic data.
+``lidar/poses.json`` is the *vehicle* pose (x right, y forward, z up, origin about 0.3 m above the
+road), not the Pandar64 pose. It is re-axed to the NCore rig (x forward, y left, z up) and moved
+straight down onto the road: the offset is the dataset constant of
+``tools/data_converter/pandaset/rig_origin.json`` (measured over all 103 sequences) and is recorded in
+the sequence meta ``rig_origin``. The first rig pose is stored as the static
+``world -> world_global`` pose, so ``world_global`` is the PandaSet sequence world frame; sensor and
+cuboid poses in ``world_global`` do not depend on the rig origin. The raw GPS is kept as poses generic
+data.
 
 Extrinsics
 ^^^^^^^^^^
 The static calibration comes from the devkit (``docs/static_extrinsic_calibration.yaml``); each entry
 maps Pandar64 points into a sensor frame. Per sequence, the Pandar64 pose in the vehicle frame is
 anchored through the front camera's world poses, and camera extrinsics are estimated from each
-camera's own world poses, so projections agree with PandaSet's camera poses.
+camera's own world poses, so projections agree with PandaSet's camera poses. Only captures with a
+PandaSet timestamp on the camera's trigger grid enter that fit.
 
 Camera Sensors
 ^^^^^^^^^^^^^^
@@ -37,8 +42,12 @@ Camera Sensors
        **camera_back** -- 1920x1080, wide field of view
 
 The released images are already undistorted, so intrinsics are stored as
-:class:`~ncore.data.IdealPinholeCameraModelParameters` with global shutter. Repeated camera frames
-(same timestamp and image as the next frame) are dropped.
+:class:`~ncore.data.IdealPinholeCameraModelParameters` with global shutter. Camera timestamps are
+locked to the Pandar64 sweep (a per-camera trigger offset of -100 to -19 ms). Some sequences fill a
+missing capture with a byte-identical copy of the next one, timestamp included (all cameras of ``054``,
+59 of 80 frames; the back camera of ``052``, ``058``, ``062``, ``139``). One frame is stored per distinct
+image; copies are counted as duplicates in the camera's ``frame_accounting`` metadata, and distinct
+images sharing a timestamp would get a time recovered from the trigger offset.
 
 LiDAR Sensors
 ^^^^^^^^^^^^^
@@ -47,14 +56,20 @@ LiDAR Sensors
 
 PandaSet ships both lidars' points in world coordinates, motion-compensated per point. Each point is
 mapped back into its sensor frame at its own timestamp, so NCore stores raw per-point-time rays (no
-structured model). The optional per-point semantic class is stored as frame generic data.
+structured model). The optional per-point semantic class is stored as frame generic data. PandaSet
+repeats a PandarGT sweep in the next frame now and then; such frames are skipped and listed in the
+lidar's ``frame_accounting`` and ``skipped_frames`` metadata.
 
 Cuboids
 ^^^^^^^
-Cuboids are stored relative to ``world_global`` at the lidar frame timestamp with the PandaSet
-``uuid`` as track id and the 27 native labels (snake_cased). PandaSet's width/length order and its
-``yaw = 0`` facing +y are converted to the NCore ``BBox3`` convention. The PandarGT-timed duplicate of
-objects annotated for both lidars is dropped by default.
+Cuboids are stored relative to ``world_global`` with the PandaSet ``uuid`` as track id and the 27
+native labels (snake_cased). PandaSet's width/length order and its ``yaw = 0`` facing +y are converted
+to the NCore ``BBox3`` convention. The PandarGT-timed duplicate of objects annotated for both lidars is
+dropped by default. Each box is stamped at the median capture time of its own lidar's returns (up to
+100 ms before the frame time): over all 103 sequences, the along-track offset between the Pandar64 and
+the PandarGT box of the same moving object grows with speed times their capture-time difference
+(slope 0.92), so the boxes describe the objects at their capture time. ``--cuboid-time lidar-frame``
+keeps the old lidar frame stamps.
 
 Usage
 -----
