@@ -17,7 +17,10 @@ load("@ncore_pip_deps//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 load("//bazel/pytest:defs.bzl", "pytest_test")
 
-exports_files(["valid_scenes.txt"])
+exports_files([
+    "convert_args_ncorev2.txt",
+    "valid_scenes.txt",
+])
 
 # CADC specific utilities: sensor maps, calibration / NovAtel / timestamp readers, geometry helpers
 py_library(
@@ -25,8 +28,12 @@ py_library(
     srcs = ["utils.py"],
     deps = [
         requirement("numpy"),
+        requirement("pillow"),
         requirement("pyyaml"),
+        requirement("torch"),
         requirement("universal_pathlib"),
+        "//ncore:pylib",
+        "//tools/data_converter:pylib_converter_utils",
     ],
 )
 
@@ -36,12 +43,14 @@ py_library(
     srcs = [
         "converter.py",
     ],
+    data = ["rig_origin.json"],
     # used by //tools/data_converter:smoke_test
     visibility = ["//tools/data_converter:__pkg__"],
     deps = [
         ":pylib_utils",
         requirement("click"),
         requirement("numpy"),
+        requirement("scipy"),
         requirement("tqdm"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
@@ -63,6 +72,54 @@ alias(
     actual = ":convert",
 )
 
+# Undistortion check of the camera images (LiDAR edges in the periphery; labelled vs undistorted raw images)
+py_library(
+    name = "pylib_check_undistortion",
+    srcs = ["check_undistortion.py"],
+    deps = [
+        ":pylib_utils",
+        requirement("click"),
+        requirement("numpy"),
+        requirement("pillow"),
+        requirement("scipy"),
+        requirement("torch"),
+        requirement("universal_pathlib"),
+        "//ncore:pylib",
+    ],
+)
+
+py_binary(
+    name = "check_undistortion",
+    srcs = ["check_undistortion.py"],
+    main = "check_undistortion.py",
+    deps = [":pylib_check_undistortion"],
+)
+
+pytest_test(
+    name = "pytest_check_undistortion",
+    srcs = ["check_undistortion_test.py"],
+    python_versions = ["3.11"],
+    deps = [
+        ":pylib_check_undistortion",
+        requirement("numpy"),
+        requirement("scipy"),
+    ],
+)
+
+# Inventory of the raw release against the labelled one (what --frames raw10hz relies on)
+py_binary(
+    name = "inspect_raw",
+    srcs = ["inspect_raw.py"],
+    main = "inspect_raw.py",
+    deps = [
+        ":pylib_utils",
+        requirement("click"),
+        requirement("numpy"),
+        requirement("pillow"),
+        requirement("universal_pathlib"),
+    ],
+)
+
 # Integration test for the CADC converter (requires CADC_DIR env var)
 pytest_test(
     name = "pytest_converter",
@@ -75,8 +132,12 @@ pytest_test(
         ":pylib_utils",
         requirement("numpy"),
         requirement("parameterized"),
+        requirement("pillow"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
+        "//tools/data_converter:pylib_converter_test_utils",
+        "//tools/data_converter:pylib_converter_utils",
+        "//tools/data_converter:pylib_validate_sequence",
     ],
 )
 
@@ -84,9 +145,15 @@ pytest_test(
 pytest_test(
     name = "pytest_utils",
     srcs = ["utils_test.py"],
+    data = ["rig_origin.json"],
     python_versions = ["3.11"],
     deps = [
         ":pylib_utils",
+        "//ncore:pylib",
+        "//tools/data_converter:pylib_converter_utils",
         requirement("numpy"),
+        requirement("pillow"),
+        requirement("torch"),
+        requirement("universal_pathlib"),
     ],
 )

@@ -17,23 +17,27 @@
 
 Requires the CADC_DIR environment variable pointing to the CADC root that contains the date folders
 (``<CADC_DIR>/<date>/{calib,<drive>}``). Set CADC_SEQUENCE (e.g. ``2019_02_27_0047``) to choose the drive
-(default: the first one found).
+(default: the first one found), CADC_MAX_LABEL_FRAMES to convert only the first N label instants, and CADC_RAW=1
+to also test ``--frames raw10hz`` (needs ``<drive>/raw``).
 """
 
+import io
 import os
 import tempfile
 import unittest
 
-from typing import Literal, cast
+from typing import Any, Dict, List, Literal, Optional, cast
 
 import numpy as np
 
 from parameterized import parameterized_class
+from PIL import Image
 from upath import UPath
 
 from ncore.impl.common.transformations import MotionCompensator, is_within_3d_bboxes, transform_bbox
 from ncore.impl.data import nodes
 from ncore.impl.data.types import IdealPinholeCameraModelParameters, ShutterType
+from ncore.impl.data.v4.compat import SequenceLoaderV4
 from ncore.impl.data.v4.components import (
     CameraSensorComponent,
     CuboidsComponent,
@@ -42,7 +46,7 @@ from ncore.impl.data.v4.components import (
     PosesComponent,
     SequenceComponentGroupsReader,
 )
-from tools.data_converter.cadc.converter import CadcConverter4, CadcConverter4Config
+from tools.data_converter.cadc.converter import RIG_ORIGIN_JSON, CadcConverter4, CadcConverter4Config
 from tools.data_converter.cadc.utils import (
     CADC_CATEGORY_MAP,
     CAMERA_MAP,
@@ -53,6 +57,54 @@ from tools.data_converter.cadc.utils import (
     read_timestamps_us,
     split_sequence_id,
 )
+from tools.data_converter.converter_test_utils import (
+    pose_invariance_problems,
+    rig_origin_metadata_problems,
+    road_height_status,
+    sequence_generic_meta,
+    sequence_meta_path,
+)
+from tools.data_converter.converter_utils import load_rig_origin
+from tools.data_converter.validate_sequence import FAIL, PASS, validate_sequences
+
+
+def _max_label_frames() -> Optional[int]:
+    value = os.environ.get("CADC_MAX_LABEL_FRAMES")
+    return int(value) if value else None
+
+
+def _convert(cadc_dir: str, output_dir: str, sequence_id: str, **overrides: Any) -> str:
+    """Convert one drive; returns its sequence meta path"""
+    kwargs: Dict[str, Any] = dict(
+        root_dir=cadc_dir,
+        output_dir=output_dir,
+        no_cameras=False,
+        camera_ids=None,
+        no_lidars=False,
+        lidar_ids=None,
+        no_radars=False,
+        radar_ids=None,
+        verbose=False,
+        debug=False,
+        debug_port=5678,
+        sequence_ids=(sequence_id,),
+        max_label_frames=_max_label_frames(),
+        store_type="itar",
+        zarr_format=2,
+    )
+    kwargs.update(overrides)
+    CadcConverter4.convert(CadcConverter4Config(**kwargs))
+    return sequence_meta_path(output_dir, sequence_id)
+
+
+def _json(meta: Any) -> Dict[str, Any]:
+    return cast(Dict[str, Any], meta)
+
+
+def _cuboids_by_key(meta_path: str) -> Dict[Any, Any]:
+    reader = SequenceComponentGroupsReader([UPath(meta_path)])
+    observations = list(reader.open_component_readers(CuboidsComponent.Reader).values())[0].get_observations()
+    return {(o.track_id, int(o.timestamp_us)): o for o in observations}
 
 
 # Expected optical-axis azimuth (deg, rig frame) per camera, from the CADC calibration.
@@ -75,6 +127,7 @@ EXPECTED_CAMERA_AZIMUTH_DEG = {
 class TestCadcConverter(unittest.TestCase):
     store_type: Literal["itar", "directory"]
     zarr_format: nodes.ZarrFormat
+    source_meta: Optional[str] = None  # --rig-origin source conversion, made on first use
 
     @classmethod
     def setUpClass(cls):
@@ -88,30 +141,17 @@ class TestCadcConverter(unittest.TestCase):
         cls.drive_dir = UPath(cls.cadc_dir) / date / drive
 
         cls._tempdir = tempfile.TemporaryDirectory(prefix="cadc_test_")
-        config = CadcConverter4Config(
-            root_dir=cls.cadc_dir,
-            output_dir=cls._tempdir.name,
-            no_cameras=False,
-            camera_ids=None,
-            no_lidars=False,
-            lidar_ids=None,
-            no_radars=False,
-            radar_ids=None,
-            verbose=False,
-            debug=False,
-            debug_port=5678,
-            sequence_ids=(cls.sequence_id,),
-            store_type=cls.store_type,
-            zarr_format=cls.zarr_format,
+        cls.output_dir = cls._tempdir.name
+        cls.meta = _convert(
+            cls.cadc_dir, cls.output_dir, cls.sequence_id, store_type=cls.store_type, zarr_format=cls.zarr_format
         )
-        CadcConverter4.convert(config)
-
-        meta = UPath(cls._tempdir.name) / cls.sequence_id / f"{cls.sequence_id}.json"
-        cls.reader = SequenceComponentGroupsReader([meta])
+        cls.reader = SequenceComponentGroupsReader([UPath(cls.meta)])
         cls.poses = list(cls.reader.open_component_readers(PosesComponent.Reader).values())[0]
         cls.static = dict(cls.poses.get_static_poses())
         cls.T_rig_world, cls.pose_ts = cls.poses.get_dynamic_pose("rig", "world")
         cls.lidar_ts = read_timestamps_us(cls.drive_dir / "labeled" / "lidar_points" / "timestamps.txt")
+        cls.lidar_ts = cls.lidar_ts[: _max_label_frames() or len(cls.lidar_ts)]
+        cls.h = -load_rig_origin(RIG_ORIGIN_JSON, mode="dataset").offset_m[2]
 
     @classmethod
     def tearDownClass(cls):
@@ -162,8 +202,13 @@ class TestCadcConverter(unittest.TestCase):
             az = np.degrees(np.arctan2(optical_axis[1], optical_axis[0]))
             err = abs((az - expected_az + 180.0) % 360.0 - 180.0)
             self.assertLess(err, 5.0, f"{cam_id}: optical axis azimuth {az:.1f} deg, expected ~{expected_az}")
-            self.assertGreater(float(T[2, 3]), 1.0, f"{cam_id}: camera should sit > 1 m above the rig origin")
+            z = float(T[2, 3])
+            self.assertTrue(1.4 <= z <= 2.1, f"{cam_id}: camera z {z:.3f} m above the road-level rig origin")
             self.assertLess(abs(float(optical_axis[2])), 0.2, f"{cam_id}: optical axis should be ~horizontal")
+
+    def test_lidar_extrinsic_on_road_rig(self):
+        T = self.static[(LIDAR_ID, "rig")].astype(np.float64)
+        np.testing.assert_allclose(T[:3, 3], [1.036723, 0.0, 1.927344 + self.h], atol=1e-5)
 
     # --- Lidar ----------------------------------------------------------------
 
@@ -247,6 +292,160 @@ class TestCadcConverter(unittest.TestCase):
         if total == 0:
             self.skipTest("no near cars")
         self.assertGreater(occupied / total, 0.8, f"only {occupied}/{total} near cars contain > 5 points")
+
+    # --- Rig origin (COM) -----------------------------------------------------
+
+    def _source_conversion(self) -> str:
+        if self.store_type != "itar":
+            self.skipTest("additional conversions run with the itar store only")
+        cls = type(self)
+        if cls.source_meta is None:
+            cls.source_meta = _convert(
+                str(self.cadc_dir), f"{self.output_dir}/source", self.sequence_id, rig_origin="source"
+            )
+        return cls.source_meta
+
+    def test_rig_origin_on_road(self):
+        status, message = road_height_status(self.meta)
+        self.assertEqual(status, PASS, message)
+
+    def test_rig_origin_metadata(self):
+        expected = load_rig_origin(RIG_ORIGIN_JSON, mode="dataset").offset_m
+        self.assertEqual(rig_origin_metadata_problems(self.meta, expected), [])
+        meta = sequence_generic_meta(self.meta)
+        self.assertEqual(meta["static_classes"], ["traffic_guidance_objects"])
+        self.assertEqual(meta["cadc_frames"], "labelled_3hz")
+
+    def test_pose_invariance_to_rig_origin(self):
+        self.assertEqual(pose_invariance_problems(self._source_conversion(), self.meta), [])
+
+    def test_cuboids_shift_with_rig(self):
+        source, dataset = _cuboids_by_key(self._source_conversion()), _cuboids_by_key(self.meta)
+        self.assertEqual(set(source), set(dataset))
+        for key, a in source.items():
+            b = dataset[key]
+            self.assertAlmostEqual(float(b.bbox3.centroid[2] - a.bbox3.centroid[2]), self.h, places=5)
+            np.testing.assert_array_equal(a.bbox3.centroid[:2], b.bbox3.centroid[:2])
+            np.testing.assert_array_equal(a.bbox3.dim, b.bbox3.dim)
+            np.testing.assert_array_equal(a.bbox3.rot, b.bbox3.rot)
+
+
+class TestCadcRaw10Hz(unittest.TestCase):
+    """``--frames raw10hz`` against ``--frames labelled`` of the same drive (CADC_RAW=1, needs <drive>/raw)"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cadc_dir = os.environ.get("CADC_DIR")
+        if cls.cadc_dir is None or os.environ.get("CADC_RAW") != "1":
+            raise unittest.SkipTest("CADC_DIR / CADC_RAW=1 not set -- skipping the raw10hz tests")
+        sequences = list_sequences(UPath(cls.cadc_dir), "raw10hz")
+        if not sequences:
+            raise unittest.SkipTest("no drive with raw streams")
+        cls.sequence_id = os.environ.get("CADC_SEQUENCE", sequences[0])
+        date, drive = split_sequence_id(cls.sequence_id)
+        cls.drive_dir = UPath(cls.cadc_dir) / date / drive
+        if not (cls.drive_dir / "raw").exists():
+            raise unittest.SkipTest(f"{cls.drive_dir}/raw missing")
+        cls._tempdir = tempfile.TemporaryDirectory(prefix="cadc_raw_test_")
+        cls.raw_meta = _convert(cls.cadc_dir, f"{cls._tempdir.name}/raw", cls.sequence_id, frames="raw10hz")
+        cls.lab_meta = _convert(cls.cadc_dir, f"{cls._tempdir.name}/lab", cls.sequence_id)
+        cls.raw = SequenceLoaderV4(SequenceComponentGroupsReader([UPath(cls.raw_meta)]), "default")
+        cls.lab = SequenceLoaderV4(SequenceComponentGroupsReader([UPath(cls.lab_meta)]), "default")
+        cls.reader = SequenceComponentGroupsReader([UPath(cls.raw_meta)])
+        n = len(read_timestamps_us(cls.drive_dir / "labeled" / "lidar_points" / "timestamps.txt"))
+        cls.n = min(n, _max_label_frames() or n)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tempdir.cleanup()
+
+    def test_frame_counts(self):
+        readers: Dict[str, Any] = dict(self.reader.open_component_readers(CameraSensorComponent.Reader))
+        readers.update(self.reader.open_component_readers(LidarSensorComponent.Reader))
+        for sensor_id, reader in readers.items():
+            accounting = _json(reader.generic_meta_data)["frame_accounting"]
+            self.assertEqual(accounting["kept"], reader.frames_count, sensor_id)
+            self.assertEqual(accounting["window"], "label_window")
+            self.assertGreaterEqual(reader.frames_count, 0.98 * (3 * self.n - 2), sensor_id)
+
+    def test_labelled_lidar_times_are_frames(self):
+        reader = self.reader.open_component_readers(LidarSensorComponent.Reader)[LIDAR_ID]
+        refs = {
+            _json(reader.get_frame_generic_meta_data(int(t)))["reference_timestamp_us"]
+            for t in reader.frames_timestamps_us[:, 1]
+        }
+        labelled = read_timestamps_us(self.drive_dir / "labeled" / "lidar_points" / "timestamps.txt")[: self.n]
+        self.assertTrue({int(t) for t in labelled} <= refs)
+
+    def test_cuboids_equal_labelled(self):
+        raw, lab = _cuboids_by_key(self.raw_meta), _cuboids_by_key(self.lab_meta)
+        self.assertEqual(set(raw), set(lab))
+        problems = pose_invariance_problems(self.lab_meta, self.raw_meta)
+        self.assertFalse([p for p in problems if p.startswith("cuboids")], problems)
+
+    def test_poses(self):
+        _, ts = list(self.reader.open_component_readers(PosesComponent.Reader).values())[0].get_dynamic_pose(
+            "rig", "world"
+        )
+        self.assertAlmostEqual(float(np.median(np.diff(ts.astype(np.int64)))) / 1e3, 10.0, delta=1.0)
+        raw_meta, lab_meta = sequence_generic_meta(self.raw_meta), sequence_generic_meta(self.lab_meta)
+        np.testing.assert_allclose(
+            raw_meta["world_global_origin_lat_lon_ellipsoidal_height"],
+            lab_meta["world_global_origin_lat_lon_ellipsoidal_height"],
+            atol=1e-9,
+        )
+        poses = list(self.reader.open_component_readers(PosesComponent.Reader).values())[0]
+        self.assertLessEqual(_json(poses.generic_meta_data)["pose_source_check"]["max_position_m"], 0.01)
+        self.assertEqual(raw_meta["label_window"]["policy"], "cadc_label_span")
+
+    def test_labelled_instants_reproduce_labelled_release(self):
+        """At label instants: re-compensated rays = the labelled sweep (1 cm p99), images = the labelled PNG"""
+        lidar = self.raw.get_lidar_sensor(LIDAR_ID)
+        reader = self.reader.open_component_readers(LidarSensorComponent.Reader)[LIDAR_ID]
+        poses = list(self.reader.open_component_readers(PosesComponent.Reader).values())[0]
+        T_rig_world, pose_ts = poses.get_dynamic_pose("rig", "world")
+        static = dict(poses.get_static_poses())
+        compensator = MotionCompensator.from_sensor_rig(LIDAR_ID, static[(LIDAR_ID, "rig")], T_rig_world, pose_ts)
+        checked = 0
+        for i, t in enumerate(lidar.frames_timestamps_us[:, 1].tolist()):
+            meta = _json(reader.get_frame_generic_meta_data(int(t)))
+            k = int(meta["cadc_labelled_index"])
+            if k < 0:
+                continue
+            start, end = (int(x) for x in lidar.frames_timestamps_us[i])
+            xyz = lidar.get_frame_ray_bundle_direction(i) * lidar.get_frame_ray_bundle_return_distance_m(i, 0)[:, None]
+            res = compensator.motion_compensate_points(
+                LIDAR_ID,
+                xyz,
+                lidar.get_frame_ray_bundle_timestamp_us(i),
+                start,
+                end,
+                int(meta["reference_timestamp_us"]),
+            )
+            src = read_lidar(self.drive_dir / "labeled" / "lidar_points" / "data" / f"{k:010d}.bin")[:, :3]
+            self.assertEqual(len(src), len(xyz))
+            self.assertLess(float(np.percentile(np.linalg.norm(res.xyz_e_reftime - src, axis=1), 99)), 0.01)
+            checked += 1
+        self.assertGreater(checked, 0)
+        for camera_id, (index, _) in CAMERA_MAP.items():
+            camera = self.raw.get_camera_sensor(camera_id)
+            creader = self.reader.open_component_readers(CameraSensorComponent.Reader)[camera_id]
+            mads: List[float] = []
+            for i, t in enumerate(camera.frames_timestamps_us[:, 1].tolist()):
+                k = int(_json(creader.get_frame_generic_meta_data(int(t)))["cadc_labelled_index"])
+                if k < 0:
+                    continue
+                stored = Image.open(io.BytesIO(camera.get_frame_data(i).get_encoded_image_data())).convert("L")
+                with (self.drive_dir / "labeled" / f"image_{index}" / "data" / f"{k:010d}.png").open("rb") as f:
+                    labelled = Image.open(io.BytesIO(f.read())).convert("L")
+                diff = np.asarray(stored, np.float32) - np.asarray(labelled, np.float32)
+                mads.append(float(np.abs(diff).mean()))
+            self.assertTrue(mads, camera_id)
+            self.assertLessEqual(float(np.median(mads)), 3.0, camera_id)
+
+    def test_validator_no_fail(self):
+        report = validate_sequences([self.raw_meta], frames_per_sensor=3, require_metadata=True)[0]
+        self.assertNotEqual(report.status, FAIL, report.format())
 
 
 if __name__ == "__main__":

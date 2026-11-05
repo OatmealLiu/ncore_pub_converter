@@ -1,0 +1,48 @@
+{
+  "schema": 1,
+  "dataset": "cadc",
+  "source_frame": "cadc:base_link",
+  "definition": "road plane below CADC base_link (rear-axle centre, CADC paper Sec. IV); x, y kept",
+  "method": "dataset_constant",
+  "offset_m": [
+    0.0,
+    0.0,
+    -0.32
+  ],
+  "rotation_xyz_deg": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "nominal": {
+    "axle_height_m": 0.34,
+    "source": "rear-axle centre; Lincoln MKZ loaded tyre radius (tyre size not verified); provisional h 0.35 (probe 2019_02_27_0070 fused plane -0.353) until measure_rig_origin over all 75 drives"
+  },
+  "measurement": {
+    "tool": "measure_rig_origin (fused capture-time LiDAR road plane, 4-15 m ring, validator estimate_road_plane)",
+    "converter_commit": "e820495204 (old conversions, source rig frame)",
+    "date": "2026-11-05",
+    "input_root": "/lustre/fs12/portfolios/nvr/projects/nvr_dvl_research/users/mingxuanl/datasets/ncoreV4/cadc",
+    "sequences": 75,
+    "road_frames": 12,
+    "road_z_median_m": -0.322,
+    "road_z_iqr_m": 0.053,
+    "road_z_p10_p90_m": [
+      -0.368,
+      -0.245
+    ],
+    "groups": {
+      "2018": {
+        "n": 18,
+        "median_m": -0.314
+      },
+      "2019_02_27": {
+        "n": 57,
+        "median_m": -0.324
+      }
+    },
+    "rule_met": false,
+    "rule_note": "IQR 0.053 > 0.04 (snow-covered roads, single vehicle and calibration); 2018 / 2019 medians 0.010 apart (< 0.05: no date switch); h = 0.32 within the 0.30-0.42 sanity band. User review."
+  },
+  "vehicle": null
+}
