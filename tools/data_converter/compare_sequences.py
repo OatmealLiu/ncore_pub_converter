@@ -37,8 +37,9 @@ a PROBLEM when it fails (exit code 1), and every difference is reported with its
 Intended changes are declared with ``--intended NAME`` (repeatable); each relaxes one item and is listed in the report:
 
 - ``capture_stamps``: cuboid stamps moved to their capture times (PandaSet): cuboids are matched per track by the
-  nearest time within ``--cuboid-time-tol-us``; OLD boxes the new conversion drops for a repeated sweep (cuboid meta
-  ``cuboid_time.dropped_repeated_sweep``) may stay unmatched;
+  nearest time within ``--cuboid-time-tol-us``; OLD boxes the new conversion drops for a repeated sweep or a stamp
+  not after the track's previous one (cuboid meta ``cuboid_time.dropped_repeated_sweep`` and
+  ``dropped_not_after_previous``) may stay unmatched;
 - ``sweep_period``: LiDAR frame windows and per-ray times moved by up to 5 ms (KITTI-360 sweep = frame period); frames
   are matched by the nearest END, rays must still agree in direction and distance;
 - ``bridged_gaps``: sensor poses inside NEW's bridged pose gaps (``kitti360_segment.bridged_pose_gaps``) may differ by
@@ -262,12 +263,14 @@ def _in_windows(t: np.ndarray, windows: Sequence[Tuple[int, int]]) -> np.ndarray
     return mask
 
 
-def _dropped_repeated_sweep(reader: SequenceComponentGroupsReader) -> int:
-    """Boxes the conversion dropped for repeated sweeps (PandaSet capture-time cuboids)"""
+def _declared_dropped(reader: SequenceComponentGroupsReader) -> int:
+    """Boxes the conversion dropped for repeated sweeps or non-increasing stamps (PandaSet capture-time cuboids)"""
     cuboids = reader.open_component_readers(CuboidsComponent.Reader).get("default")
     meta = cast(Dict[str, Any], dict(cuboids.generic_meta_data)) if cuboids is not None else {}
-    block = (meta.get("cuboid_time") or {}).get("dropped_repeated_sweep") or {}
-    return int(block.get("boxes", 0))
+    block = meta.get("cuboid_time") or {}
+    return sum(
+        int((block.get(key) or {}).get("boxes", 0)) for key in ("dropped_repeated_sweep", "dropped_not_after_previous")
+    )
 
 
 def compare(
@@ -375,7 +378,7 @@ def compare(
         if dims > CUBOID_DIM_TOL_M:
             problems.append(f"cuboids: box sizes differ by up to {dims:.4f} m")
     if unmatched_old:
-        allowed = _dropped_repeated_sweep(new_reader) if "capture_stamps" in intended_set else 0
+        allowed = _declared_dropped(new_reader) if "capture_stamps" in intended_set else 0
         cub["declared_dropped"] = allowed
         if len(unmatched_old) > allowed:
             example = boxes_old[unmatched_old[0]]

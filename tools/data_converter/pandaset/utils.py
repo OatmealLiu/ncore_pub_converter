@@ -746,6 +746,22 @@ def cuboid_capture_times_us(
     return times, sources
 
 
+def after_previous_stamp(track_ids: Sequence[str], stamps: Sequence[int], last: Dict[str, int]) -> List[bool]:
+    """Whether each box's capture stamp is after its track's last kept stamp (``last``: track -> stamp, updated in
+    place with the kept ones).
+
+    Consecutive Pandar64 sweeps overlap by about 3 ms at the seam, so a box on the seam is seen at the end of frame
+    k's sweep and at the start of frame k+1's: both capture times fall within a fraction of a millisecond and the
+    second can come out earlier (048: 0.18 ms). Such a box observes the same instant again and is not kept."""
+    keep: List[bool] = []
+    for track_id, stamp in zip(track_ids, stamps):
+        ok = track_id not in last or int(stamp) > last[track_id]
+        if ok:
+            last[track_id] = int(stamp)
+        keep.append(ok)
+    return keep
+
+
 def pandargt_rows_fingerprint(rows: pd.DataFrame) -> Tuple[int, str]:
     """(row count, SHA-1 over the sorted per-point times) of one LiDAR's rows of a frame: identifies the sweep.
 

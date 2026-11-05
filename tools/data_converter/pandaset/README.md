@@ -132,9 +132,12 @@ annotations is converted. The output sequence id is the PandaSet folder name (e.
   capture time; `--cuboid-time lidar-frame` keeps the old frame stamps. In a frame whose PandarGT (or
   Pandar64) sweep repeats the previous frame's, that lidar's boxes have no capture time of their own (the repeated
   points carry the previous frame's times), so in capture mode they are dropped (about 160 boxes in 49 sequences
-  would otherwise jump back in time); the validator's `cuboid_track_time` check requires every track's stamps to
-  increase. The cuboid component records `cuboid_time` (mode, fallback counts, capture - frame time,
-  `dropped_repeated_sweep`). Static classes (cones, pylons,
+  would otherwise jump back in time). Consecutive Pandar64 sweeps overlap by about 3 ms at the seam, so a box on
+  the seam is seen at the end of one sweep and the start of the next, and its second capture time can come out a
+  fraction of a millisecond earlier (048: 4 tracks, 0.18 ms); a box stamped at or before its track's previous box
+  is dropped too. The validator's `cuboid_track_time` check requires every track's stamps to strictly increase.
+  The cuboid component records `cuboid_time` (mode, fallback counts, capture - frame time,
+  `dropped_repeated_sweep`, `dropped_not_after_previous`). Static classes (cones, pylons,
   signs, ...) are listed in the sequence meta `static_classes`.
 
 ## Coordinate frames

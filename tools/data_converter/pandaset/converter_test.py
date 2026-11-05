@@ -358,12 +358,20 @@ class TestPandasetConverter(unittest.TestCase):
                 window = (gt_window[0] - 5_000, gt_window[1] + 5_000) if sensor == 1 else (t - 105_000, t + 5_000)
                 expected.setdefault(uuid, []).append(window)
         self.assertEqual(meta["dropped_repeated_sweep"]["boxes"] > 0, dropped > 0)
+        # the stored stamps fall in their frames' windows in order; the missing ones were stamped at or before their
+        # track's previous box (sweep seam) and are counted in the meta
+        not_after = 0
         for uuid, windows in expected.items():
             if uuid not in stamps:  # unmapped label
                 continue
-            self.assertEqual(len(stamps[uuid]), len(windows), uuid)
-            for stamp, (lo, hi) in zip(stamps[uuid], windows):
-                self.assertTrue(lo <= stamp <= hi, f"{uuid}: stamp {stamp} outside [{lo}, {hi}]")
+            k = 0
+            for stamp in stamps[uuid]:
+                while k < len(windows) and not windows[k][0] <= stamp <= windows[k][1]:
+                    k += 1
+                self.assertLess(k, len(windows), f"{uuid}: stamp {stamp} outside its frames' windows {windows}")
+                k += 1
+            not_after += len(windows) - len(stamps[uuid])
+        self.assertEqual(not_after, meta["dropped_not_after_previous"]["boxes"])
 
     def test_vehicle_pose_is_pandaset_pose(self):
         """The rig trajectory is PandaSet's lidar/poses.json (re-axed), moved by the rig origin."""

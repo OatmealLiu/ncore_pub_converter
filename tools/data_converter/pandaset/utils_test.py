@@ -35,6 +35,7 @@ from tools.data_converter.pandaset.utils import (
     T_POSE_RIG,
     CameraFrameRecord,
     TriggerModel,
+    after_previous_stamp,
     assign_camera_captures,
     check_image_size,
     classify_lidar_skip,
@@ -431,6 +432,15 @@ class TestPandasetTiming(unittest.TestCase):
         times, sources = cuboid_capture_times_us(lidar, boxes, np.zeros(3))
         self.assertEqual(sources, ["points", "sector", "frame", "frame"])
         self.assertEqual(times.tolist(), [1_000_000, 2_000_000, 1_500_000, 3_000_000])
+
+    def test_after_previous_stamp(self):
+        # 048 track 7e5dc166: a static box on the Pandar64 seam, seen at the end of one sweep and the start of the next
+        last: Dict[str, int] = {}
+        self.assertEqual(after_previous_stamp(["a", "b"], [1_200_639, 1_150_000], last), [True, True])
+        self.assertEqual(after_previous_stamp(["a", "b"], [1_200_460, 1_250_000], last), [False, True])
+        self.assertEqual(after_previous_stamp(["a"], [1_200_639], last), [False])  # an equal stamp is not kept either
+        self.assertEqual(after_previous_stamp(["a"], [1_300_000], last), [True])
+        self.assertEqual(last, {"a": 1_300_000, "b": 1_250_000})
 
     def test_pandargt_duplicate_window(self):
         rows = pd.DataFrame({"t": [1.0, 2.0], "x": [1.0, 2.0], "y": [0.0, 0.0], "z": [0.0, 0.1]})
