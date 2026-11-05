@@ -29,11 +29,13 @@ Frames (verified on the data):
 
 from __future__ import annotations
 
+import hashlib
+import re
 import xml.etree.ElementTree as ET
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -514,3 +516,441 @@ def box_to_bbox3_array(box: Kitti360Box) -> np.ndarray:
     """``Kitti360Box`` -> NCore ``BBox3`` array ``[cx, cy, cz, dx, dy, dz, rx, ry, rz]`` (xyz Euler)."""
     rx, ry, rz = Rotation.from_matrix(box.rotation).as_euler("xyz")
     return np.array([*box.centroid, *box.dim, rx, ry, rz], dtype=np.float32)
+
+
+# --- Segments (~20 s clips of a drive) -----------------------------------------------
+
+SEGMENT_ID_PATTERN = re.compile(r"^(?P<drive>\d{4}_\d{2}_\d{2}_drive_\d{4}_sync)_(?P<frame>\d{6})$")
+DRIVE_ID_PATTERN = re.compile(r"^\d{4}_\d{2}_\d{2}_drive_\d{4}_sync$")
+SEMANTIC_WINDOW_PATTERN = re.compile(r"^(\d{10})_(\d{10})\.ply$")
+
+# Object classes that do not move (validator static_object_drift); NCore class ids of the static KITTI-360 objects
+STATIC_CLASSES: Tuple[str, ...] = (
+    "box",
+    "lamp",
+    "pole",
+    "smallpole",
+    "stop",
+    "traffic_light",
+    "traffic_sign",
+    "trash_bin",
+    "vending_machine",
+)
+
+
+def segment_id(drive: str, first_frame: int) -> str:
+    """``<drive>_<first frame:06d>``"""
+    return f"{drive}_{first_frame:06d}"
+
+
+def parse_segment_id(value: str) -> Tuple[str, Optional[int]]:
+    """Segment ID -> (drive, first frame); a drive ID -> (drive, None); anything else raises"""
+    match = SEGMENT_ID_PATTERN.match(value)
+    if match:
+        return match.group("drive"), int(match.group("frame"))
+    if DRIVE_ID_PATTERN.match(value):
+        return value, None
+    raise ValueError(f"Not a KITTI-360 drive or segment ID: {value}")
+
+
+def frame_period_us(frame_ts_us: np.ndarray) -> int:
+    """Median Velodyne timestamp step, ignoring holes (steps > 1.5 x the provisional median)"""
+    d = np.diff(np.asarray(frame_ts_us, dtype=np.int64))
+    d = d[d > 0]
+    m = float(np.median(d))
+    return int(round(float(np.median(d[d <= 1.5 * m]))))
+
+
+def segment_time_limits(frame_ts_us: np.ndarray, f0: int, f1: int, period_us: int) -> Tuple[int, List[List[int]]]:
+    """(gap limit, time holes) of the frames f0..f1: the limit is max(1.5 P, the largest frame step + 1 us), so a
+    sub-second recording hole inside a segment (a Velodyne frame missing between posed frames) is a declared gap, not
+    a label-coverage failure; holes = [[frame, next frame, step_us]] for every step above 1.5 P"""
+    ts = np.asarray(frame_ts_us[f0 : f1 + 1], dtype=np.int64)
+    base = int(1.5 * period_us)
+    if len(ts) < 2:
+        return base, []
+    steps = np.diff(ts)
+    holes = [[f0 + int(i), f0 + int(i) + 1, int(steps[i])] for i in np.flatnonzero(steps > base)]
+    return max(base, int(steps.max()) + 1), holes
+
+
+@dataclass(frozen=True)
+class SegmentPlanParams:
+    segment_us: int = 20_000_000  # 0: one segment per run
+    min_segment_us: int = 10_000_000
+    max_pose_gap_us: int = 1_000_000
+
+
+@dataclass(frozen=True, eq=False)
+class DriveFrames:
+    """Everything the planner needs about a drive (listings only, no sensor data)"""
+
+    drive: str
+    frame_ts_us: np.ndarray  # [N] int64, index = frame index
+    lidar: np.ndarray  # [N] bool: .bin present
+    cameras: Dict[str, np.ndarray]  # camera_id -> [N] bool: image + timestamp line present (increasing)
+    posed_frames: np.ndarray  # [P] int64 sorted, after the plausibility / increasing-time filters
+    labelled: Optional[np.ndarray]  # [N] bool, None = no label trimming
+    coverage_source: str  # "semantic-windows" | "static-boxes" | "none"
+
+
+@dataclass(frozen=True)
+class Kitti360Segment:
+    segment_id: str
+    drive: str
+    run: int
+    index_in_run: int
+    segments_in_run: int
+    first_frame: int
+    last_frame: int  # inclusive
+    first_ts_us: int
+    last_ts_us: int
+    duration_us: int  # last_ts - first_ts + period
+    bridged_gaps: Tuple[Tuple[int, int, int], ...]  # (posed a, posed b, t_b - t_a) with a < last, b > first
+    cut_before: str  # drive_start | segment_length | <drop reason of frame first - 1>
+    cut_after: str  # drive_end | segment_length | <drop reason of frame last + 1>
+
+
+@dataclass(frozen=True)
+class DroppedRange:
+    drive: str
+    first_frame: int
+    last_frame: int
+    reason: str
+
+
+def _set_if_empty(reason: np.ndarray, mask: np.ndarray, value: str) -> None:
+    reason[mask & (reason == "")] = value
+
+
+def _ranges(values: np.ndarray) -> List[Tuple[int, int, str]]:
+    """Runs of equal non-empty values: (first, last, value)"""
+    out: List[Tuple[int, int, str]] = []
+    for i, v in enumerate(values.tolist()):
+        if not v:
+            continue
+        if out and out[-1][1] == i - 1 and out[-1][2] == v:
+            out[-1] = (out[-1][0], i, v)
+        else:
+            out.append((i, i, v))
+    return out
+
+
+def plan_drive_segments(
+    frames: DriveFrames, params: SegmentPlanParams
+) -> Tuple[List[Kitti360Segment], List[DroppedRange], int]:
+    """Segments of a drive, the dropped frame ranges (with reasons) and the frame period P.
+
+    A frame is usable when its timestamp increases, it is posed or inside a bridged pose gap (consecutive posed
+    frames at most ``max_pose_gap_us`` apart), its scan and every camera image exist, and it is label-covered.
+    Runs of consecutive usable frames (a split pose gap also ends a run) are cut into windows of ``segment_us``
+    from the run start; a last window shorter than ``min_segment_us`` merges into the previous one, a run shorter
+    than ``min_segment_us`` is dropped (``short_run``). Segments and dropped ranges partition the drive's frames.
+    """
+    drive = frames.drive
+    ts = np.asarray(frames.frame_ts_us, dtype=np.int64)
+    n = len(ts)
+    period = frame_period_us(ts) if n > 1 else 0
+    posed = np.asarray(frames.posed_frames, dtype=np.int64)
+    if len(posed) < 2:
+        return [], ([DroppedRange(drive, 0, n - 1, "before_first_pose")] if n else []), period
+    reason = np.full(n, "", dtype=object)
+    start_run = np.zeros(n, dtype=bool)
+    order_bad = np.zeros(n, dtype=bool)
+    order_bad[1:] = np.diff(ts) <= 0
+    _set_if_empty(reason, order_bad, "no_timestamp_order")
+    idx = np.arange(n)
+    _set_if_empty(reason, idx < posed[0], "before_first_pose")
+    _set_if_empty(reason, idx > posed[-1], "after_last_pose")
+    gaps: List[Tuple[int, int, int]] = []
+    for a, b in zip(posed[:-1].tolist(), posed[1:].tolist()):
+        if ts[b] - ts[a] > params.max_pose_gap_us:
+            _set_if_empty(reason, (idx > a) & (idx < b), "pose_gap")
+            start_run[b] = True
+        elif b - a > 1:
+            gaps.append((a, b, int(ts[b] - ts[a])))
+    _set_if_empty(reason, ~np.asarray(frames.lidar, dtype=bool), "missing_lidar")
+    for camera_id in sorted(frames.cameras):
+        _set_if_empty(reason, ~np.asarray(frames.cameras[camera_id], dtype=bool), f"missing_camera:{camera_id}")
+    if frames.labelled is not None:
+        _set_if_empty(reason, ~np.asarray(frames.labelled, dtype=bool), "unlabelled")
+
+    usable = np.flatnonzero(reason == "")
+    runs: List[np.ndarray] = []
+    if len(usable):
+        breaks = np.flatnonzero((np.diff(usable) > 1) | start_run[usable[1:]]) + 1
+        runs = np.split(usable, breaks)
+
+    plan: List[Tuple[int, List[np.ndarray]]] = []  # (run index, groups)
+    for r, run in enumerate(runs):
+        t0 = int(ts[run[0]])
+        if int(ts[run[-1]]) - t0 + period < params.min_segment_us:
+            reason[run] = "short_run"
+            continue
+        if params.segment_us <= 0:
+            groups = [run]
+        else:
+            k = (ts[run] - t0) // params.segment_us
+            groups = [run[k == j] for j in np.unique(k)]
+            if len(groups) > 1 and int(ts[groups[-1][-1]] - ts[groups[-1][0]]) + period < params.min_segment_us:
+                tail = groups.pop()
+                groups[-1] = np.concatenate([groups[-1], tail])
+        plan.append((r, groups))
+
+    def neighbour_reason(f: int) -> str:
+        return str(reason[f]) if reason[f] else "pose_gap"  # usable neighbour in another run: split gap
+
+    segments: List[Kitti360Segment] = []
+    for r, groups in plan:
+        for i, g in enumerate(groups):
+            f0, f1 = int(g[0]), int(g[-1])
+            cut_before = "drive_start" if f0 == 0 else ("segment_length" if i > 0 else neighbour_reason(f0 - 1))
+            cut_after = (
+                "drive_end" if f1 == n - 1 else ("segment_length" if i < len(groups) - 1 else neighbour_reason(f1 + 1))
+            )
+            segments.append(
+                Kitti360Segment(
+                    segment_id=segment_id(drive, f0),
+                    drive=drive,
+                    run=r,
+                    index_in_run=i,
+                    segments_in_run=len(groups),
+                    first_frame=f0,
+                    last_frame=f1,
+                    first_ts_us=int(ts[f0]),
+                    last_ts_us=int(ts[f1]),
+                    duration_us=int(ts[f1] - ts[f0]) + period,
+                    bridged_gaps=tuple(x for x in gaps if x[0] < f1 and x[1] > f0),
+                    cut_before=cut_before,
+                    cut_after=cut_after,
+                )
+            )
+    dropped = [DroppedRange(drive, a, b, v) for a, b, v in _ranges(reason)]
+    return segments, dropped, period
+
+
+def read_semantic_windows(static_dir: UPath) -> Optional[List[Tuple[int, int]]]:
+    """``data_3d_semantics/train/<drive>/static/<a:010d>_<b:010d>.ply`` -> [(a, b)], None without the folder"""
+    if not static_dir.exists():
+        return None
+    out = []
+    for p in static_dir.iterdir():
+        match = SEMANTIC_WINDOW_PATTERN.match(p.name)
+        if match:
+            out.append((int(match.group(1)), int(match.group(2))))
+    return sorted(out)
+
+
+def static_box_coverage(boxes: Sequence[Kitti360Box]) -> List[Tuple[int, int]]:
+    """Visibility windows of the static boxes"""
+    return sorted({(b.start_frame, b.end_frame) for b in boxes if b.frame < 0 and b.start_frame <= b.end_frame})
+
+
+def coverage_mask(windows: Sequence[Tuple[int, int]], n: int) -> np.ndarray:
+    """[n] bool: frame inside the union of the windows (inclusive)"""
+    mask = np.zeros(n, dtype=bool)
+    for a, b in windows:
+        mask[max(a, 0) : min(b, n - 1) + 1] = True
+    return mask
+
+
+def valid_pose_rows(
+    pose_frames: np.ndarray, T_world_pose: np.ndarray, frame_ts_us: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pose rows kept by the converter: plausible tilt, frame inside the timestamps, strictly increasing time"""
+    keep = plausible_pose_mask(T_world_pose) & (pose_frames < len(frame_ts_us)) & (pose_frames >= 0)
+    pose_frames, T_world_pose = pose_frames[keep], T_world_pose[keep]
+    ts = np.asarray(frame_ts_us, dtype=np.int64)[pose_frames]
+    increasing = np.concatenate([[True], np.diff(ts) > 0]) if len(ts) else np.zeros(0, dtype=bool)
+    return pose_frames[increasing], T_world_pose[increasing]
+
+
+def gap_fill_poses(
+    T_a: np.ndarray,
+    T_b: np.ndarray,
+    t: np.ndarray,
+    t_a: int,
+    t_b: int,
+    speeds_m_s: Optional[np.ndarray],
+) -> Tuple[np.ndarray, str]:
+    """Poses at times ``t`` (t_a < t < t_b) between ``T_a`` and ``T_b`` (float64): translation lerp, rotation slerp
+    at the fraction s of the OXTS distance travelled (trapezoid of ``speeds_m_s`` at [t_a, *t, t_b]), else of the
+    time. Returns (poses [K, 4, 4], "oxts_speed" | "linear")."""
+    from scipy.spatial.transform import Slerp
+
+    t = np.asarray(t, dtype=np.float64)
+    s = (t - t_a) / float(t_b - t_a)
+    method = "linear"
+    if speeds_m_s is not None and len(speeds_m_s) == len(t) + 2 and bool(np.all(np.isfinite(speeds_m_s))):
+        tt = np.concatenate([[t_a], t, [t_b]]) / 1e6
+        v = np.asarray(speeds_m_s, dtype=np.float64)
+        d = np.concatenate([[0.0], np.cumsum(0.5 * (v[1:] + v[:-1]) * np.diff(tt))])
+        if d[-1] > 1e-3:
+            s, method = np.maximum.accumulate(np.clip(d[1:-1] / d[-1], 0.0, 1.0)), "oxts_speed"
+    s = np.clip(s, 0.0, 1.0)
+    T_a = np.asarray(T_a, dtype=np.float64)
+    T_b = np.asarray(T_b, dtype=np.float64)
+    out = np.tile(np.eye(4), (len(t), 1, 1))
+    out[:, :3, 3] = T_a[:3, 3][None, :] + s[:, None] * (T_b[:3, 3] - T_a[:3, 3])[None, :]
+    slerp = Slerp([0.0, 1.0], Rotation.from_matrix(np.stack([T_a[:3, :3], T_b[:3, :3]])))
+    out[:, :3, :3] = slerp(s).as_matrix()
+    return out, method
+
+
+def static_box_frames(box: Kitti360Box, frames: np.ndarray, ego_xy: np.ndarray, radius_m: float) -> np.ndarray:
+    """Frames (of a segment) at which a static box is emitted: inside its window and within ``radius_m``"""
+    frames = np.asarray(frames)
+    in_window = (frames >= box.start_frame) & (frames <= box.end_frame)
+    near = np.linalg.norm(np.asarray(ego_xy) - box.centroid[:2], axis=1) <= radius_m
+    return frames[in_window & near]
+
+
+SEGMENT_TABLE_COLUMNS = (
+    "segment_id",
+    "drive",
+    "run",
+    "index_in_run",
+    "first_frame",
+    "last_frame",
+    "frames",
+    "first_ts_us",
+    "last_ts_us",
+    "duration_s",
+    "bridged_gaps",
+    "max_bridged_gap_ms",
+    "cut_before",
+    "cut_after",
+)
+
+
+def segment_table_rows(segments: Sequence[Kitti360Segment]) -> List[str]:
+    """Tab-separated table rows (no header) in plan order"""
+    rows = []
+    for s in segments:
+        max_gap = max((g[2] for g in s.bridged_gaps), default=0)
+        values = [
+            s.segment_id,
+            s.drive,
+            s.run,
+            s.index_in_run,
+            s.first_frame,
+            s.last_frame,
+            s.last_frame - s.first_frame + 1,
+            s.first_ts_us,
+            s.last_ts_us,
+            f"{s.duration_us / 1e6:.3f}",
+            len(s.bridged_gaps),
+            f"{max_gap / 1e3:.1f}",
+            s.cut_before,
+            s.cut_after,
+        ]
+        rows.append("\t".join(str(v) for v in values))
+    return rows
+
+
+def plan_sha1(segments: Sequence[Kitti360Segment]) -> str:
+    """SHA-1 of a drive's segment rows (tab-joined, newline-terminated, table order)"""
+    return hashlib.sha1("".join(row + "\n" for row in segment_table_rows(segments)).encode()).hexdigest()
+
+
+def write_segment_table(
+    path: UPath, segments: Sequence[Kitti360Segment], dropped: Sequence[DroppedRange], plan: Dict[str, object],
+    frame_ts_us: Dict[str, np.ndarray],
+) -> None:  # fmt: skip
+    """Segments TSV (``# kitti360 segment plan`` + plan parameters, header, rows) and ``<path>.dropped.tsv``"""
+    lines = [
+        "# kitti360 segment plan " + " ".join(f"{k}={v}" for k, v in plan.items()),
+        "\t".join(SEGMENT_TABLE_COLUMNS),
+    ]
+    path.write_text("\n".join(lines + segment_table_rows(segments)) + "\n")
+    dropped_lines = ["drive\tfirst_frame\tlast_frame\tframes\tseconds\treason"]
+    for d in dropped:
+        ts = frame_ts_us[d.drive]
+        seconds = (int(ts[d.last_frame]) - int(ts[d.first_frame])) / 1e6 if len(ts) else 0.0
+        dropped_lines.append(
+            f"{d.drive}\t{d.first_frame}\t{d.last_frame}\t{d.last_frame - d.first_frame + 1}\t{seconds:.3f}\t{d.reason}"
+        )
+    UPath(str(path) + ".dropped.tsv").write_text("\n".join(dropped_lines) + "\n")
+
+
+def read_segment_table(path: UPath) -> List[Kitti360Segment]:
+    """Segments of a table written by ``write_segment_table`` (bridged gaps: count only, not the gap list)"""
+    out = []
+    for line in path.read_text().splitlines():
+        if not line or line.startswith("#") or line.startswith("segment_id\t"):
+            continue
+        v = line.split("\t")
+        out.append(
+            Kitti360Segment(
+                segment_id=v[0],
+                drive=v[1],
+                run=int(v[2]),
+                index_in_run=int(v[3]),
+                segments_in_run=-1,
+                first_frame=int(v[4]),
+                last_frame=int(v[5]),
+                first_ts_us=int(v[7]),
+                last_ts_us=int(v[8]),
+                duration_us=int(round(float(v[9]) * 1e6)),
+                bridged_gaps=(),
+                cut_before=v[12],
+                cut_after=v[13],
+            )
+        )
+    return out
+
+
+def read_drive_frames(
+    root_dir: UPath,
+    drive: str,
+    cameras: Dict[str, Tuple[str, str]],
+    label_coverage: str = "auto",
+    bbox_set: str = "train",
+) -> DriveFrames:
+    """``DriveFrames`` of a drive from listings and text files only.
+
+    Args:
+        cameras: camera_id -> (KITTI-360 folder ``image_0X``, image subfolder ``data_rect`` / ``data_rgb``)
+        label_coverage: ``auto`` (semantic windows, else static-box windows), ``semantic-windows``,
+            ``static-boxes`` or ``none``
+    """
+    velodyne = root_dir / "data_3d_raw" / drive / "velodyne_points"
+    frame_ts = read_timestamps_us(velodyne / "timestamps.txt")
+    n = len(frame_ts)
+
+    def present(indices: Sequence[int]) -> np.ndarray:
+        mask = np.zeros(n, dtype=bool)
+        idx = np.asarray([i for i in indices if 0 <= i < n], dtype=np.int64)
+        mask[idx] = True
+        return mask
+
+    lidar = present(list_frame_indices(velodyne / "data", ".bin"))
+    camera_masks: Dict[str, np.ndarray] = {}
+    for camera_id, (folder, subdir) in cameras.items():
+        cam_dir = root_dir / "data_2d_raw" / drive / folder
+        mask = present(list_frame_indices(cam_dir / subdir, ".png"))
+        cam_ts = read_timestamps_us(cam_dir / "timestamps.txt")
+        has_ts = np.zeros(n, dtype=bool)
+        has_ts[: min(n, len(cam_ts))] = True
+        increasing = np.ones(n, dtype=bool)
+        m = min(n, len(cam_ts))
+        increasing[1:m] = np.diff(cam_ts[:m]) > 0
+        camera_masks[camera_id] = mask & has_ts & increasing
+
+    pose_frames, T_world_pose = read_poses(root_dir / "data_poses" / drive / "poses.txt")
+    posed, _ = valid_pose_rows(pose_frames, T_world_pose, frame_ts)
+
+    labelled: Optional[np.ndarray] = None
+    source = "none"
+    if label_coverage != "none":
+        windows = None
+        if label_coverage in ("auto", "semantic-windows"):
+            windows = read_semantic_windows(root_dir / "data_3d_semantics" / "train" / drive / "static")
+            source = "semantic-windows"
+            if windows is None and label_coverage == "semantic-windows":
+                raise ValueError(f"{drive}: no data_3d_semantics/train/{drive}/static folder")
+        if windows is None:
+            windows = static_box_coverage(read_boxes(root_dir / "data_3d_bboxes" / bbox_set / f"{drive}.xml"))
+            source = "static-boxes"
+        labelled = coverage_mask(windows, n)
+    return DriveFrames(drive, frame_ts, lidar, camera_masks, posed, labelled, source)

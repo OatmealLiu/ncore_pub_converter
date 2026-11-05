@@ -1,0 +1,50 @@
+{
+  "schema": 1,
+  "dataset": "kitti360",
+  "source_frame": "kitti360:oxts",
+  "definition": "road plane below the OXTS/IMU origin (poses.txt pose frame re-axed x forward, y left, z up); x, y kept",
+  "method": "dataset_constant",
+  "offset_m": [
+    0.0,
+    0.0,
+    -0.93
+  ],
+  "rotation_xyz_deg": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "nominal": {
+    "road_depth_m": 0.894,
+    "source": "KITTI setup: Velodyne 1.73 m above the road, Velodyne z 0.836 m in the OXTS frame (the sim KITTI-360 rig uses 0.894 m); provisional 0.91 (spec 03 D7: ego-lane plane -0.922, COM fused plane -0.908 on drive 0003) until measure_rig_origin"
+  },
+  "measurement": {
+    "tool": "measure_rig_origin (fused capture-time LiDAR road plane, 4-15 m ring, validator estimate_road_plane)",
+    "date": "2026-11-05",
+    "input_root": "/lustre/fs12/portfolios/nvr/projects/nvr_dvl_research/users/mingxuanl/datasets/ncoreV4/kitti360 (whole drives)",
+    "sequences": 9,
+    "road_frames": 60,
+    "road_z_median_m": -0.933,
+    "road_z_iqr_m": 0.011,
+    "road_z_p10_p90_m": [
+      -0.947,
+      -0.925
+    ],
+    "per_drive_m": {
+      "0000": -0.945,
+      "0002": -0.927,
+      "0003": -0.923,
+      "0004": -0.926,
+      "0005": -0.933,
+      "0006": -0.935,
+      "0007": -0.956,
+      "0009": -0.926,
+      "0010": -0.938
+    },
+    "rule_met": false,
+    "rule_note": "n = 9 drives < 10 (IQR and nominal 0.894-0.93 +- 0.05 met); spec 03 P7a asks for 5 segments per drive in the source frame. User review.",
+    "measured_with_commit": "e820495204",
+    "decision": "Accepted -0.93 m (round-1 review D1, 2026-11-05): 9 drives, IQR 0.011 m; the rule fails only on n = 9. No 45-segment source-frame measurement: validation measures all 338 segments."
+  },
+  "vehicle": null
+}

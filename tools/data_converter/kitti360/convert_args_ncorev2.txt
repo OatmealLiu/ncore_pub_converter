@@ -1,0 +1,1 @@
+--segment-seconds 20 --min-segment-seconds 10 --max-pose-gap-seconds 1.0 --gap-interpolation oxts-speed --label-coverage auto

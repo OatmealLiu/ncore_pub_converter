@@ -13,17 +13,21 @@ into NCore V4 format. It reads the KITTI-360 files directly and does not depend 
 Conventions
 -----------
 
-KITTI-360 provides 9 annotated sequences (1,031 to 14,056 frames at 10 Hz) with a perspective stereo
+KITTI-360 provides 9 annotated drives (1,031 to 14,056 frames at 9.56 Hz) with a perspective stereo
 pair, two fisheye cameras, a Velodyne HDL-64E, a SICK push-broom lidar, GPS/IMU poses and world-frame 3D
-boxes; it has no radar. Each sequence is converted into one NCore sequence.
+boxes; it has no radar. Each drive is cut into ~20 s segments (10-30 s), one NCore sequence each, with ID
+``<drive>_<first frame:06d>``: runs of frames that are posed (or inside a pose gap of at most 1 s, bridged with
+explicit poses), have every sensor and lie inside the annotation windows. The plan (segments and dropped frames
+with their reasons) is written by ``--plan-only`` and recorded in each segment's metadata.
 
 Ego Poses
 ^^^^^^^^^
 ``data_poses/<seq>/poses.txt`` gives the GPS/IMU pose (x forward, y right, z down) in the KITTI-360 world
-for a subset of frames. It is re-axed to the NCore rig (x forward, y left, z up); frames outside the
-posed range are not converted. The first rig pose is stored as the static ``world -> world_global``
-pose, so ``world_global`` is the KITTI-360 world frame. The raw OXTS rows are kept as poses generic
-data.
+for a subset of frames. It is re-axed to x forward, y left, z up and moved straight down onto the road by the
+dataset constant of ``tools/data_converter/kitti360/rig_origin.json`` (recorded in the sequence meta
+``rig_origin``). Frames inside a bridged pose gap get poses along the chord, timed by the OXTS speed. The first
+rig pose of a segment is stored as the static ``world -> world_global`` pose, so ``world_global`` is the
+KITTI-360 world frame. The raw OXTS rows of the segment are kept as poses generic data.
 
 Camera Sensors
 ^^^^^^^^^^^^^^
@@ -39,18 +43,19 @@ model fitted to the radial MEI projection is stored (sub-pixel deviation up to t
 
 LiDAR Sensors
 ^^^^^^^^^^^^^
-    1. **lidar_top** -- Velodyne HDL-64E, 10 Hz
+    1. **lidar_top** -- Velodyne HDL-64E, 9.56 Hz
 
 The Velodyne scans are raw. The timestamp marks the forward-facing instant half-way through a
-clockwise revolution that starts at the rear, so per-point times follow from the azimuth and each
-frame spans 100 ms around the timestamp. No structured lidar model is stored.
+clockwise revolution that starts at the rear, so per-point times follow from the azimuth; one revolution lasts
+the drive's frame period (~104.6 ms), and each frame spans that period around the timestamp. No structured
+lidar model is stored.
 
 Cuboids
 ^^^^^^^
 World-frame boxes from ``data_3d_bboxes/train`` are stored relative to ``world_global`` with full
-rotation. Dynamic objects have one box per frame; static objects have one box per sequence that is
-emitted for the frames inside its visibility window and near the ego. Only the 19 box-detection
-classes are kept.
+rotation. Dynamic objects have one box per frame; static objects have one box per drive that is
+emitted for the segment frames inside its visibility window and near the ego. Only the 19 box-detection
+classes are kept; track ids are the same in every segment of a drive.
 
 Usage
 -----

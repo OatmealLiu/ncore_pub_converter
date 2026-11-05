@@ -13,14 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""KITTI-360 to NCore V4 converter."""
+"""KITTI-360 to NCore V4 converter: each drive is cut into ~20 s segments, one NCore sequence each."""
 
 from __future__ import annotations
 
+import functools
+import json
 import logging
+import shutil
 
-from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Literal, Optional, Tuple, cast
 
 import click
 import numpy as np
@@ -48,12 +51,21 @@ from ncore.impl.data.v4.components import (
     SequenceComponentGroupsWriter,
 )
 from ncore.impl.data.v4.types import ComponentGroupAssignments
-from ncore.impl.data_converter.base import FileBasedDataConverter, FileBasedDataConverterConfig
-from tools.data_converter.cli import cli
+from ncore.impl.data_converter.base import BaseDataConverterConfig, FileBasedDataConverter
+from tools.data_converter.cli import cli, public_converter_options
 from tools.data_converter.converter_utils import (
-    extend_pose_timeline,
+    RIG_FRAME_NOTE,
+    FrameAccounting,
+    LabelRun,
+    PublicConverterConfig,
+    RigOriginPosesWriter,
+    converter_provenance,
+    label_window_meta,
+    load_rig_origin,
     points_to_rays,
-    select_sequence_ids,
+    read_sequence_list,
+    restrict_pose_timeline,
+    sequence_meta_extras,
     write_sequence_meta,
 )
 from tools.data_converter.kitti360.utils import (
@@ -61,30 +73,53 @@ from tools.data_converter.kitti360.utils import (
     FISHEYE_CAMERA_MAP,
     LIDAR_ID,
     OXTS_FIELD_NAMES,
+    STATIC_CLASSES,
     T_POSE_RIG,
-    VELODYNE_SWEEP_US,
+    DriveFrames,
+    DroppedRange,
+    Kitti360Box,
+    Kitti360Segment,
+    SegmentPlanParams,
     box_to_bbox3_array,
     class_id_from_name,
-    crop_trajectory,
     fit_opencv_fisheye_to_mei,
+    gap_fill_poses,
     list_frame_indices,
     list_sequences,
-    plausible_pose_mask,
+    parse_segment_id,
+    plan_drive_segments,
+    plan_sha1,
     read_boxes,
     read_calib_cam_to_pose,
     read_calib_cam_to_velo,
+    read_drive_frames,
     read_mei_yaml,
     read_oxts_rows,
     read_perspective_calibration,
     read_poses,
     read_timestamps_us,
     read_velodyne_scan,
+    segment_time_limits,
+    static_box_frames,
+    valid_pose_rows,
     velodyne_point_timestamps_us,
+    write_segment_table,
 )
 
 
 # Drop degenerate returns only (the nearest Velodyne returns are at ~1.8 m).
 MIN_RANGE_M = 0.1
+
+RIG_ORIGIN_JSON = UPath(__file__).parent / "rig_origin.json"
+
+# KITTI-360 folder and image subfolder per camera
+CAMERA_DIRS: Dict[str, Tuple[str, str]] = {
+    **{camera_id: (folder, "data_rect") for camera_id, folder in CAMERA_MAP.items()},
+    **{camera_id: (folder, "data_rgb") for camera_id, folder in FISHEYE_CAMERA_MAP.items()},
+}
+
+# OXTS columns of the forward and left velocity (gap timing)
+OXTS_VF, OXTS_VL = OXTS_FIELD_NAMES.index("vf"), OXTS_FIELD_NAMES.index("vl")
 
 
 # -----------------------------------------------------------------------------
@@ -93,15 +128,16 @@ MIN_RANGE_M = 0.1
 
 
 @dataclass(kw_only=True, slots=True)
-class Kitti360Converter4Config(FileBasedDataConverterConfig):
+class Kitti360Converter4Config(PublicConverterConfig):
     """Configuration for KITTI-360 to NCore V4 conversion."""
 
+    # Drive IDs (all segments of the drive) or segment IDs (<drive>_<first frame:06d>)
     sequence_ids: Optional[Tuple[str, ...]] = None
     sequence_list: Optional[str] = None
     store_type: Literal["itar", "directory"] = "itar"
     component_group_profile: Literal["default", "separate-sensors", "separate-all"] = "separate-sensors"
     store_sequence_meta: bool = True
-    # Convert at most this many frames (from the first posed frame on); None converts the full sequence.
+    # Convert at most this many frames of each selected segment (smoke tests); None converts the full segment.
     max_frames: Optional[int] = None
     # Box set: "train" (detection classes are identical in "train_full", which only adds stuff classes).
     bbox_set: Literal["train", "train_full"] = "train"
@@ -111,6 +147,144 @@ class Kitti360Converter4Config(FileBasedDataConverterConfig):
     store_oxts: bool = True
     # Convert the MEI fisheyes (image_02 / image_03) as OpenCV fisheye cameras (fitted model).
     fisheye: bool = True
+    # Segmentation: segment length (0: one segment per run), shortest segment / run, longest bridged pose gap
+    segment_seconds: float = 20.0
+    min_segment_seconds: float = 10.0
+    max_pose_gap_seconds: float = 1.0
+    # Poses inside bridged gaps: timed by the OXTS speed along the chord, or linear in time
+    gap_interpolation: Literal["oxts-speed", "linear"] = "oxts-speed"
+    # Frames kept: inside the KITTI-360 annotation windows (semantic windows, else static-box windows) or all
+    label_coverage: Literal["auto", "semantic-windows", "static-boxes", "none"] = "auto"
+    # Velodyne sweep duration: 0 = the drive's frame period (~104.6 ms); 100000 reproduces the old timing
+    velodyne_sweep_us: int = 0
+    # Write the segment plan (segments TSV + dropped TSV); with plan_only, write it and convert nothing
+    segment_table: Optional[str] = None
+    plan_only: bool = False
+
+
+# -----------------------------------------------------------------------------
+# Drive plans (cached per process: the base class builds a converter per sequence)
+# -----------------------------------------------------------------------------
+
+
+@dataclass
+class DrivePlan:
+    frames: DriveFrames
+    segments: List[Kitti360Segment]
+    dropped: List[DroppedRange]
+    period_us: int
+    sha1: str
+    params: SegmentPlanParams
+    by_id: Dict[str, Kitti360Segment] = field(default_factory=dict)
+
+
+def _camera_dirs(config: Kitti360Converter4Config) -> Dict[str, Tuple[str, str]]:
+    """Active cameras of the config (``--no-cameras`` / ``--camera-ids`` / ``--no-fisheye``)"""
+    candidates = {c: d for c, d in CAMERA_DIRS.items() if config.fisheye or c in CAMERA_MAP}
+    if config.no_cameras:
+        return {}
+    if config.camera_ids:
+        return {c: d for c, d in candidates.items() if c in config.camera_ids}
+    return candidates
+
+
+def _plan_params(config: Kitti360Converter4Config) -> SegmentPlanParams:
+    return SegmentPlanParams(
+        segment_us=int(round(config.segment_seconds * 1e6)),
+        min_segment_us=int(round(config.min_segment_seconds * 1e6)),
+        max_pose_gap_us=int(round(config.max_pose_gap_seconds * 1e6)),
+    )
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_plan(
+    root_dir: str,
+    drive: str,
+    cameras: Tuple[Tuple[str, str, str], ...],
+    label_coverage: str,
+    bbox_set: str,
+    params: SegmentPlanParams,
+) -> DrivePlan:
+    frames = read_drive_frames(UPath(root_dir), drive, {c: (f, s) for c, f, s in cameras}, label_coverage, bbox_set)
+    segments, dropped, period = plan_drive_segments(frames, params)
+    plan = DrivePlan(frames, segments, dropped, period, plan_sha1(segments), params)
+    plan.by_id = {s.segment_id: s for s in segments}
+    return plan
+
+
+def drive_plan(config: Kitti360Converter4Config, drive: str) -> DrivePlan:
+    cameras = tuple(sorted((c, f, s) for c, (f, s) in _camera_dirs(config).items()))
+    return _cached_plan(
+        str(config.root_dir), drive, cameras, config.label_coverage, config.bbox_set, _plan_params(config)
+    )
+
+
+def resolve_requests(config: Kitti360Converter4Config) -> List[Tuple[str, List[str], bool]]:
+    """(drive, segment IDs, requested as a whole drive) in request order"""
+    available = list_sequences(UPath(config.root_dir))
+    if config.sequence_ids:
+        requested = list(config.sequence_ids)
+    elif config.sequence_list:
+        requested = read_sequence_list(config.sequence_list)
+    else:
+        requested = list(available)
+    out: List[Tuple[str, List[str], bool]] = []
+    for value in requested:
+        drive, first = parse_segment_id(value)
+        if drive not in available:
+            raise ValueError(f"KITTI-360 drive {drive} not available under {config.root_dir}")
+        plan = drive_plan(config, drive)
+        if first is None:
+            if not plan.segments:
+                logging.getLogger(__name__).warning(f"{drive}: no segment in the plan")
+            out.append((drive, [s.segment_id for s in plan.segments], True))
+        elif value in plan.by_id:
+            out.append((drive, [value], False))
+        else:
+            raise ValueError(f"{value} is not a segment of {drive}; segments: {list(plan.by_id)[:5]}")
+    return out
+
+
+def write_plan(config: Kitti360Converter4Config, drives: List[str], path: UPath) -> None:
+    """Segment table of the drives (``--segment-table`` / ``--plan-only``) and a per-drive summary"""
+    segments: List[Kitti360Segment] = []
+    dropped: List[DroppedRange] = []
+    frame_ts: Dict[str, np.ndarray] = {}
+    plans = [drive_plan(config, d) for d in drives]
+    for plan in plans:
+        segments += plan.segments
+        dropped += plan.dropped
+        frame_ts[plan.frames.drive] = plan.frames.frame_ts_us
+    params = _plan_params(config)
+    header: Dict[str, object] = {
+        "segment_s": params.segment_us / 1e6,
+        "min_segment_s": params.min_segment_us / 1e6,
+        "max_pose_gap_s": params.max_pose_gap_us / 1e6,
+        "label_coverage": config.label_coverage,
+        "gap_interpolation": config.gap_interpolation,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_segment_table(path, segments, dropped, header, frame_ts)
+    for plan in plans:
+        reasons: Dict[str, int] = {}
+        for d in plan.dropped:
+            reasons[d.reason] = reasons.get(d.reason, 0) + d.last_frame - d.first_frame + 1
+        gaps = {g for s in plan.segments for g in s.bridged_gaps}
+        click.echo(
+            f"{plan.frames.drive}: {len(plan.frames.frame_ts_us)} frames, "
+            f"{sum(s.last_frame - s.first_frame + 1 for s in plan.segments)} in {len(plan.segments)} segments, "
+            f"period {plan.period_us} us, coverage {plan.frames.coverage_source}, bridged gaps {len(gaps)} "
+            f"(longest {max((g[2] for g in gaps), default=0) / 1e3:.0f} ms), dropped {reasons}"
+        )
+    # scans the plan uses that are empty or not a multiple of 16 bytes
+    for plan in plans:
+        velodyne = UPath(config.root_dir) / "data_3d_raw" / plan.frames.drive / "velodyne_points" / "data"
+        for s in plan.segments:
+            for f in range(s.first_frame, s.last_frame + 1):
+                size = (velodyne / f"{f:010d}.bin").stat().st_size
+                if size == 0 or size % 16:
+                    click.echo(f"WARNING {plan.frames.drive} frame {f}: scan of {size} bytes")
+    click.echo(f"plan written to {path}")
 
 
 # -----------------------------------------------------------------------------
@@ -119,16 +293,24 @@ class Kitti360Converter4Config(FileBasedDataConverterConfig):
 
 
 class Kitti360Converter4(FileBasedDataConverter):
-    """Dataset preprocessing class for converting KITTI-360 sequences to NCore V4.
+    """Dataset preprocessing class for converting KITTI-360 drives to NCore V4, one sequence per ~20 s segment.
+
+    Segments (``plan_drive_segments``): the frames of a drive that are posed (or inside a bridged pose gap of at
+    most ``max_pose_gap_seconds``), have their scan and every camera image, and lie inside the KITTI-360
+    annotation windows form runs; each run is cut into ``segment_seconds`` windows (a short tail merges into the
+    previous segment, a run shorter than ``min_segment_seconds`` is dropped). Segment ID
+    ``<drive>_<first frame:06d>``; the metadata (``kitti360_segment``, ``label_window``) records the plan.
 
     Frames and sensors (verified on the data):
 
-    - Rig / ego poses: ``data_poses/<seq>/poses.txt`` gives the GPS/IMU pose (x forward, y right, z down)
-      in the KITTI-360 world for a subset of frames, at the frame's Velodyne timestamp. It is re-axed to
-      the NCore rig (x forward, y left, z up). Implausible pose rows (down axis tilted > 30 deg, e.g. the
-      first row of ``2013_05_28_drive_0004_sync``) are dropped. Only frames inside the posed range are
-      converted. The first rig pose is the static ``world -> world_global`` anchor, so ``world_global``
-      is the KITTI-360 world frame.
+    - Rig / ego poses: ``data_poses/<seq>/poses.txt`` gives the GPS/IMU (OXTS) pose (x forward, y right, z down)
+      in the KITTI-360 world for a subset of frames, at the frame's Velodyne timestamp, re-axed to x forward,
+      y left, z up: the source rig frame of every internal computation. The stored rig is that frame moved
+      straight down onto the road by ``rig_origin.json`` (``RigOriginPosesWriter``). Implausible pose rows (down
+      axis tilted > 30 deg, e.g. the first row of ``2013_05_28_drive_0004_sync``) are dropped. Frames inside a
+      bridged pose gap get explicit poses, timed by the OXTS speed along the chord between the posed frames. The
+      first rig pose of the segment is the static ``world -> world_global`` anchor, so ``world_global`` is the
+      KITTI-360 world frame.
     - Cameras: the two rectified perspective cameras (``image_00`` / ``image_01``, PNG) with ideal pinhole
       intrinsics from ``P_rect_0x``; the extrinsic of the *rectified* camera is
       ``calib_cam_to_pose @ inv(R_rect_0x)`` (py123d kitti360_parser.py:368-405). Global shutter, frame
@@ -138,17 +320,20 @@ class Kitti360Converter4(FileBasedDataConverter):
     - Lidar: the Velodyne HDL-64E, raw (not motion-compensated), extrinsic
       ``calib_cam_to_pose(image_00) @ inv(calib_cam_to_velo)`` (py123d kitti360_helper.py:254-276).
       The timestamp is the camera trigger time when the scanner faces forward, half-way through a
-      clockwise revolution starting at the rear; per-point times follow from the azimuth (as in the
-      KITTI Raw converter). No structured model (``model_element=None``). Intensity is already in [0, 1].
+      clockwise revolution starting at the rear; one revolution lasts the drive's frame period (~104.6 ms, 9.56
+      Hz), and per-point times follow from the azimuth. No structured model (``model_element=None``). Intensity
+      is already in [0, 1].
     - Cuboids: world-frame boxes from ``data_3d_bboxes``, stored relative to ``world_global`` with full
-      rotation. Dynamic objects carry one box per frame; static objects one box per sequence, emitted for
-      every converted frame inside the object's ``[start_frame, end_frame]`` window and within
-      ``static_box_radius_m`` of the ego. Only the 19 box-detection classes are kept.
+      rotation. Dynamic objects carry one box per frame; static objects one box per drive, emitted for
+      every segment frame inside the object's ``[start_frame, end_frame]`` window and within
+      ``static_box_radius_m`` of the ego. Only the 19 box-detection classes are kept; track ids are the
+      KITTI-360 global ids, the same in every segment of a drive.
     """
 
     def __init__(self, config: Kitti360Converter4Config) -> None:
         super().__init__(config)
 
+        self.config = config
         self.component_group_profile = config.component_group_profile
         self.store_type = config.store_type
         self.store_sequence_meta = config.store_sequence_meta
@@ -157,88 +342,113 @@ class Kitti360Converter4(FileBasedDataConverter):
         self.static_box_radius_m = config.static_box_radius_m
         self.store_oxts = config.store_oxts
         self.fisheye = config.fisheye
+        self.gap_interpolation = config.gap_interpolation
+        self.velodyne_sweep_us = config.velodyne_sweep_us
+        self.rig_origin_mode = config.rig_origin
+        self.rig_origin_offset = config.rig_origin_offset_m
+        self.provenance = converter_provenance(config, converter_name="kitti360-v4")
 
         self.logger = logging.getLogger(__name__)
 
     @staticmethod
     def get_sequence_ids(config: Kitti360Converter4Config) -> List[str]:
-        """Sequences with raw 2D / 3D data, poses and 3D boxes, optionally sub-selected."""
-        available = list_sequences(UPath(config.root_dir))
-        return select_sequence_ids(available, config.sequence_ids, config.sequence_list, logging.getLogger(__name__))
+        """Segment IDs of the requested drives / segments (drives in request order, segments in time order)."""
+        return [sid for _, segment_ids, _ in resolve_requests(config) for sid in segment_ids]
 
     @staticmethod
     def from_config(config: Kitti360Converter4Config) -> Kitti360Converter4:
         return Kitti360Converter4(config)
 
+    @classmethod
+    def convert(cls, config: BaseDataConverterConfig) -> None:
+        """Plan the requested drives, then convert their segments. A drive request resumes: segments whose meta
+        exists are skipped, partial segment folders removed, and ``<output>/_done/<drive>.json`` is written."""
+        config = cast(Kitti360Converter4Config, config)
+        logger = logging.getLogger(__name__)
+        requests = resolve_requests(config)
+        drives = list(dict.fromkeys(drive for drive, _, _ in requests))
+        if config.plan_only or config.segment_table:
+            table = UPath(config.segment_table or (UPath(config.output_dir) / "kitti360_segments.tsv"))
+            write_plan(config, drives, table)
+            if config.plan_only:
+                return
+        output_dir = UPath(config.output_dir)
+        for drive, segment_ids, whole_drive in requests:
+            for sid in segment_ids:
+                folder = output_dir / sid
+                if whole_drive and (folder / f"{sid}.json").exists():
+                    logger.info(f"{sid}: already converted, skipped")
+                    continue
+                if whole_drive and folder.exists():
+                    shutil.rmtree(str(folder))
+                cls.from_config(config).convert_sequence(sid)
+            if whole_drive:
+                plan = drive_plan(config, drive)
+                done = output_dir / "_done"
+                done.mkdir(parents=True, exist_ok=True)
+                (done / f"{drive}.json").write_text(
+                    json.dumps(
+                        {
+                            "segments": segment_ids,
+                            "dropped": [[d.first_frame, d.last_frame, d.reason] for d in plan.dropped],
+                            "plan_sha1": plan.sha1,
+                        },
+                        indent=1,
+                    )
+                )
+        logger.info(f"Finished converting {sum(len(s) for _, s, _ in requests)} segments in {config.output_dir}")
+
+    # -------------------------------------------------------------------------
+    # Segment conversion
+    # -------------------------------------------------------------------------
+
     def convert_sequence(self, sequence_id: str) -> None:
-        """Convert a single KITTI-360 sequence to NCore V4 format."""
+        """Convert one segment (``<drive>_<first frame:06d>``) to NCore V4 format."""
+        drive, _ = parse_segment_id(sequence_id)
+        plan = drive_plan(self.config, drive)
+        if sequence_id not in plan.by_id:
+            raise ValueError(f"{sequence_id} is not a segment of {drive}; segments: {list(plan.by_id)[:5]}")
+        seg = plan.by_id[sequence_id]
         root = self.root_dir
-        self.logger.info(f"Converting KITTI-360 sequence {sequence_id}")
+        self.logger.info(f"Converting KITTI-360 segment {sequence_id} (frames {seg.first_frame}..{seg.last_frame})")
 
-        # --- Frame timestamps + poses ----------------------------------------------------
-        lidar_dir = root / "data_3d_raw" / sequence_id / "velodyne_points"
-        frame_ts_us = read_timestamps_us(lidar_dir / "timestamps.txt")
-
-        pose_frames, T_world_pose = read_poses(root / "data_poses" / sequence_id / "poses.txt")
-        plausible = plausible_pose_mask(T_world_pose) & (pose_frames < len(frame_ts_us))
-        if not plausible.all():
-            self.logger.warning(
-                f"Dropped {int((~plausible).sum())} implausible pose rows (frames {pose_frames[~plausible][:5]})"
-            )
-        pose_frames, T_world_pose = pose_frames[plausible], T_world_pose[plausible]
-        pose_ts_us = frame_ts_us[pose_frames]
-        increasing = np.concatenate([[True], np.diff(pose_ts_us) > 0])
-        pose_frames, T_world_pose, pose_ts_us = (
-            pose_frames[increasing],
-            T_world_pose[increasing],
-            pose_ts_us[increasing],
-        )
-        assert len(pose_frames) >= 2, "Need at least two valid poses"
-
-        first_frame = int(pose_frames[0])
-        last_frame = int(pose_frames[-1])
+        frames = np.arange(seg.first_frame, seg.last_frame + 1)
         if self.max_frames is not None:
-            last_frame = min(last_frame, first_frame + self.max_frames - 1)
+            frames = frames[: self.max_frames]
+        f0, f1 = int(frames[0]), int(frames[-1])
+        frame_ts_us = plan.frames.frame_ts_us
+        period = plan.period_us
+        sweep_us = self.velodyne_sweep_us if self.velodyne_sweep_us > 0 else period
 
-        def in_range(frames: List[int]) -> List[int]:
-            return [f for f in frames if first_frame <= f <= last_frame]
-
-        # --- Active sensors + their frames -----------------------------------------------
+        # --- Active sensors + segment frames -----------------------------------------------
         all_cameras = {**CAMERA_MAP, **(FISHEYE_CAMERA_MAP if self.fisheye else {})}
         camera_ids = self.get_active_camera_ids(list(all_cameras))
         lidar_ids = self.get_active_lidar_ids([LIDAR_ID])
-
-        lidar_frames = in_range(list_frame_indices(lidar_dir / "data", ".bin")) if lidar_ids else []
-        camera_frames: Dict[str, List[int]] = {}
+        lidar_dir = root / "data_3d_raw" / drive / "velodyne_points"
         camera_ts_us: Dict[str, np.ndarray] = {}
         for camera_id in camera_ids:
-            cam_dir = root / "data_2d_raw" / sequence_id / all_cameras[camera_id]
-            image_subdir = "data_rect" if camera_id in CAMERA_MAP else "data_rgb"
-            camera_frames[camera_id] = in_range(list_frame_indices(cam_dir / image_subdir, ".png"))
-            camera_ts_us[camera_id] = read_timestamps_us(cam_dir / "timestamps.txt")
+            camera_ts_us[camera_id] = read_timestamps_us(
+                root / "data_2d_raw" / drive / all_cameras[camera_id] / "timestamps.txt"
+            )
 
-        # --- Sequence time interval -------------------------------------------------------
-        half_sweep = VELODYNE_SWEEP_US // 2
-        bounds: List[int] = []
-        if lidar_frames:
-            bounds += [int(frame_ts_us[lidar_frames[0]]) - half_sweep, int(frame_ts_us[lidar_frames[-1]]) + half_sweep]
-        for camera_id, frames in camera_frames.items():
-            if frames:
-                bounds += [int(camera_ts_us[camera_id][frames[0]]), int(camera_ts_us[camera_id][frames[-1]])]
-        assert bounds, f"No sensor frames within the posed range of {sequence_id}"
-        seq_start_us, seq_end_us = min(bounds), max(bounds)
-        sequence_timestamp_interval_us = HalfClosedInterval.from_start_end(seq_start_us, seq_end_us)
+        # --- Sequence interval: LiDAR windows of one frame period + camera times -----------
+        windows = [
+            (int(frame_ts_us[f]) - sweep_us // 2, int(frame_ts_us[f]) - sweep_us // 2 + sweep_us) for f in frames
+        ]
+        bounds = [windows[0][0], windows[-1][1]] if lidar_ids else []
+        for camera_id in camera_ids:
+            bounds += [int(camera_ts_us[camera_id][f0]), int(camera_ts_us[camera_id][f1])]
+        if not bounds:
+            bounds = [int(frame_ts_us[f0]), int(frame_ts_us[f1]) + 1]
+        sequence_timestamp_interval_us = HalfClosedInterval.from_start_end(min(bounds), max(bounds))
 
-        # --- Rig trajectory (re-anchored at the first rig pose) ----------------------------
-        T_world_rig_k360, pose_timestamps_us = crop_trajectory(
-            T_world_pose @ T_POSE_RIG, pose_ts_us.astype(np.uint64), seq_start_us, sequence_timestamp_interval_us.end
+        # --- Segment trajectory in the source rig frame (KITTI-360 world) --------------------
+        T_world_rig_k360, pose_timestamps_us, gap_meta = self._segment_trajectory(
+            drive, plan, f0, f1, sequence_timestamp_interval_us
         )
         T_world_world_global = T_world_rig_k360[0].copy()
         T_world_global_world = se3_inverse(T_world_world_global)
         T_rig_world = (T_world_global_world @ T_world_rig_k360).astype(np.float32)
-        T_rig_world, pose_timestamps_us = extend_pose_timeline(
-            T_rig_world, pose_timestamps_us, seq_start_us, sequence_timestamp_interval_us.end
-        )
 
         # --- Calibration --------------------------------------------------------------------
         calib_dir = root / "calibration"
@@ -247,6 +457,16 @@ class Kitti360Converter4(FileBasedDataConverter):
         perspective = read_perspective_calibration(calib_dir / "perspective.txt")
         T_rig_pose = se3_inverse(T_POSE_RIG)
         T_lidar_rig = (T_rig_pose @ cam_to_pose["image_00"] @ se3_inverse(T_cam00_velo)).astype(np.float32)
+
+        # --- Cuboids (before the writer: empty label instants go into the sequence meta) ----
+        observations, empty_instants = self._cuboid_observations(
+            drive, frames, frame_ts_us, T_rig_world, pose_timestamps_us, T_world_global_world
+        )
+
+        # stored rig frame: the OXTS frame moved onto the road (re-expressed by the poses writer)
+        rig_origin = load_rig_origin(
+            RIG_ORIGIN_JSON, mode=self.rig_origin_mode, offset_override_m=self.rig_origin_offset
+        )
 
         # --- Writers ------------------------------------------------------------------------
         component_groups = ComponentGroupAssignments.create(
@@ -257,7 +477,11 @@ class Kitti360Converter4(FileBasedDataConverter):
             camera_labels_ids=[],
             profile=self.component_group_profile,
         )
-
+        run = LabelRun(
+            first_us=int(frame_ts_us[f0]), last_us=int(frame_ts_us[f1]), instants=f1 - f0 + 1, period_us=period
+        )
+        # sub-second recording holes stay inside a segment: they widen its gap limits and are listed
+        gap_limit_us, time_holes = segment_time_limits(frame_ts_us, f0, f1, period)
         store_writer = SequenceComponentGroupsWriter(
             output_dir_path=self.output_dir / sequence_id,
             store_base_name=sequence_id,
@@ -267,20 +491,40 @@ class Kitti360Converter4(FileBasedDataConverter):
             zarr_format=self.zarr_format,
             generic_meta_data={
                 "source_dataset": "kitti360",
-                "kitti360_sequence": sequence_id,
-                "kitti360_frame_range": [first_frame, last_frame],
+                "kitti360_sequence": drive,
+                "kitti360_frame_range": [f0, f1],
                 "world_global": "kitti360:world",
+                "kitti360_segment": {
+                    **self._segment_meta(plan, seg, f0, f1, sweep_us, camera_ids, gap_meta),
+                    "time_holes": time_holes,
+                },
+                "label_window": label_window_meta(
+                    run,
+                    int(frame_ts_us[0]),
+                    int(frame_ts_us[-1]),
+                    max_label_gap_us=gap_limit_us,
+                    min_labelled_s=plan.params.min_segment_us / 1e6,
+                    policy="kitti360_segments",
+                    empty_label_instants_us=empty_instants,
+                    max_data_gap_us=gap_limit_us,
+                ),
+                **sequence_meta_extras(
+                    provenance=self.provenance, rig_origin=rig_origin, static_classes=STATIC_CLASSES
+                ),
             },
         )
 
         poses_writer = store_writer.register_component_writer(
-            PosesComponent.Writer,
-            component_instance_name="default",
-            group_name=component_groups.poses_component_group,
-            generic_meta_data={
+            RigOriginPosesWriter,
+            "default",
+            component_groups.poses_component_group,
+            {
                 "calibration_type": "kitti360:calibration",
                 "egomotion_type": "kitti360:data_poses",
+                "rig_frame": "kitti360:oxts",
+                "rig_frame_note": RIG_FRAME_NOTE,
             },
+            rig_origin=rig_origin,
         )
         intrinsics_writer = store_writer.register_component_writer(
             IntrinsicsComponent.Writer,
@@ -305,30 +549,31 @@ class Kitti360Converter4(FileBasedDataConverter):
             pose=T_world_world_global,
         )
         if self.store_oxts:
-            self._store_oxts(sequence_id, poses_writer, first_frame, last_frame)
+            self._store_oxts(drive, poses_writer, f0, f1)
 
         # --- Sensors ------------------------------------------------------------------------
         if lidar_ids:
             self._decode_lidar(
                 lidar_dir=lidar_dir,
-                frames=lidar_frames,
+                frames=frames.tolist(),
                 frame_ts_us=frame_ts_us,
+                sweep_us=sweep_us,
+                source_frames=int(plan.frames.lidar.sum()),
                 store_writer=store_writer,
                 poses_writer=poses_writer,
                 component_groups=component_groups,
                 T_lidar_rig=T_lidar_rig,
-                sequence_timestamp_interval_us=sequence_timestamp_interval_us,
             )
 
         self._decode_cameras(
-            sequence_id=sequence_id,
+            sequence_id=drive,
             store_writer=store_writer,
             poses_writer=poses_writer,
             intrinsics_writer=intrinsics_writer,
             masks_writer=masks_writer,
             component_groups=component_groups,
             camera_ids=camera_ids,
-            camera_frames=camera_frames,
+            camera_frames={c: frames.tolist() for c in camera_ids},
             camera_ts_us=camera_ts_us,
             cam_to_pose=cam_to_pose,
             perspective=perspective,
@@ -337,31 +582,110 @@ class Kitti360Converter4(FileBasedDataConverter):
             sequence_timestamp_interval_us=sequence_timestamp_interval_us,
         )
 
-        self._decode_cuboids(
-            sequence_id=sequence_id,
-            store_writer=store_writer,
-            component_groups=component_groups,
-            frame_ts_us=frame_ts_us,
-            first_frame=first_frame,
-            last_frame=last_frame,
-            T_rig_world=T_rig_world,
-            pose_timestamps_us=pose_timestamps_us,
-            T_world_global_world=T_world_global_world,
-            sequence_timestamp_interval_us=sequence_timestamp_interval_us,
-        )
+        if observations:
+            store_writer.register_component_writer(
+                CuboidsComponent.Writer,
+                "default",
+                component_groups.cuboid_track_observations_component_group,
+            ).store_observations(rig_origin.cuboid_observations(observations))
 
         # --- Finalize -----------------------------------------------------------------------
         ncore_4_paths = store_writer.finalize()
         if self.store_sequence_meta:
             write_sequence_meta(ncore_4_paths, self.output_dir / sequence_id, self.logger)
 
+    def _segment_trajectory(
+        self, drive: str, plan: DrivePlan, f0: int, f1: int, interval: HalfClosedInterval
+    ) -> Tuple[np.ndarray, np.ndarray, List[List[Any]]]:
+        """Rig -> KITTI-360 world poses of a segment (float64): the posed frames in [f0, f1] and the nearest posed
+        frame before / after inside the same pose span, explicit poses inside bridged gaps, cut to the interval.
+        Returns (poses, timestamps, bridged gaps [a, b, t_b - t_a, method])."""
+        ts = plan.frames.frame_ts_us
+        pose_frames, T_world_pose = read_poses(self.root_dir / "data_poses" / drive / "poses.txt")
+        pose_frames, T_world_pose = valid_pose_rows(pose_frames, T_world_pose, ts)
+        T_world_rig = T_world_pose @ T_POSE_RIG
+        t_posed = ts[pose_frames]
+        split = np.diff(t_posed) > plan.params.max_pose_gap_us  # split[i]: between posed i and i + 1
+        lo = int(np.searchsorted(pose_frames, f0))  # first posed frame >= f0
+        hi = int(np.searchsorted(pose_frames, f1, side="right")) - 1  # last posed frame <= f1
+        if lo > 0 and (lo >= len(pose_frames) or not split[lo - 1]):
+            lo -= 1
+        if hi < len(pose_frames) - 1 and (hi < 0 or not split[hi]):
+            hi += 1
+        picked = np.arange(lo, hi + 1)
+        samples_t: List[int] = [int(t_posed[i]) for i in picked]
+        samples_T: List[np.ndarray] = [T_world_rig[i] for i in picked]
+        gaps: List[List[Any]] = []
+        oxts_dir = self.root_dir / "data_poses" / drive / "oxts" / "data"
+        for i, j in zip(picked[:-1], picked[1:]):
+            a, b = int(pose_frames[i]), int(pose_frames[j])
+            if b - a <= 1:
+                continue
+            inner = np.arange(a + 1, b)
+            speeds = None
+            if self.gap_interpolation == "oxts-speed":
+                rows_frames, rows = read_oxts_rows(oxts_dir, list(range(a, b + 1)))
+                if len(rows_frames) == b - a + 1:
+                    speeds = np.hypot(rows[:, OXTS_VF], rows[:, OXTS_VL])
+            T_gap, method = gap_fill_poses(T_world_rig[i], T_world_rig[j], ts[inner], int(ts[a]), int(ts[b]), speeds)
+            samples_t += [int(t) for t in ts[inner]]
+            samples_T += list(T_gap)
+            gaps.append([a, b, int(ts[b] - ts[a]), method])
+        order = np.argsort(samples_t)
+        T = np.stack(samples_T)[order]
+        t = np.asarray(samples_t, dtype=np.uint64)[order]
+        if len(t) < 2:
+            raise ValueError(f"{drive} [{f0}, {f1}]: fewer than 2 poses in the pose span")
+        T_out, ts_out = restrict_pose_timeline(T, t, interval.start, interval.end)
+        return T_out, ts_out, gaps
+
+    def _segment_meta(
+        self,
+        plan: DrivePlan,
+        seg: Kitti360Segment,
+        f0: int,
+        f1: int,
+        sweep_us: int,
+        camera_ids: List[str],
+        gaps: List[List[Any]],
+    ) -> Dict[str, Any]:
+        ts = plan.frames.frame_ts_us
+        return {
+            "segment_id": seg.segment_id,
+            "drive": seg.drive,
+            "run": seg.run,
+            "index_in_run": seg.index_in_run,
+            "segments_in_run": seg.segments_in_run,
+            "first_frame": f0,
+            "last_frame": f1,
+            "frames": f1 - f0 + 1,
+            "first_frame_ts_us": int(ts[f0]),
+            "last_frame_ts_us": int(ts[f1]),
+            "duration_s": round((int(ts[f1]) - int(ts[f0]) + plan.period_us) / 1e6, 3),
+            "max_frames": self.max_frames,
+            "bridged_pose_gaps": gaps,
+            "cut_before": seg.cut_before,
+            "cut_after": seg.cut_after,
+            "plan": {
+                "segment_s": plan.params.segment_us / 1e6,
+                "min_segment_s": plan.params.min_segment_us / 1e6,
+                "max_pose_gap_s": plan.params.max_pose_gap_us / 1e6,
+                "label_coverage": plan.frames.coverage_source,
+                "frame_period_us": plan.period_us,
+                "velodyne_sweep_us": sweep_us,
+                "gap_interpolation": self.gap_interpolation,
+                "cameras": sorted(plan.frames.cameras),
+                "plan_sha1": plan.sha1,
+            },
+        }
+
     # -------------------------------------------------------------------------
     # OXTS
     # -------------------------------------------------------------------------
 
-    def _store_oxts(self, sequence_id: str, poses_writer: PosesComponent.Writer, first: int, last: int) -> None:
-        """Keep the raw 30-field OXTS rows of the converted frame range as poses generic data."""
-        oxts_dir = self.root_dir / "data_poses" / sequence_id / "oxts"
+    def _store_oxts(self, drive: str, poses_writer: PosesComponent.Writer, first: int, last: int) -> None:
+        """Keep the raw 30-field OXTS rows of the segment's frames as poses generic data."""
+        oxts_dir = self.root_dir / "data_poses" / drive / "oxts"
         if not (oxts_dir / "timestamps.txt").exists():
             return
         oxts_ts_us = read_timestamps_us(oxts_dir / "timestamps.txt").astype(np.uint64)
@@ -382,35 +706,38 @@ class Kitti360Converter4(FileBasedDataConverter):
         lidar_dir: UPath,
         frames: List[int],
         frame_ts_us: np.ndarray,
+        sweep_us: int,
+        source_frames: int,
         store_writer: SequenceComponentGroupsWriter,
         poses_writer: PosesComponent.Writer,
         component_groups: ComponentGroupAssignments,
         T_lidar_rig: np.ndarray,
-        sequence_timestamp_interval_us: HalfClosedInterval,
     ) -> None:
-        """Store the raw Velodyne sweeps with per-point times derived from the azimuth."""
+        """Store the raw Velodyne sweeps; one revolution of ``sweep_us`` centred on the frame time, per-point times
+        from the azimuth."""
         poses_writer.store_static_pose(source_frame_id=LIDAR_ID, target_frame_id="rig", pose=T_lidar_rig)
         lidar_writer = store_writer.register_component_writer(
             LidarSensorComponent.Writer,
             component_instance_name=LIDAR_ID,
             group_name=component_groups.lidar_component_groups.get(LIDAR_ID),
-            generic_meta_data={"sensor_model": "Velodyne HDL-64E"},
+            generic_meta_data={
+                "sensor_model": "Velodyne HDL-64E",
+                "per_point_time": (
+                    f"derived: clockwise azimuth progression over one revolution of {sweep_us} us, scanner forward at "
+                    "the frame timestamp"
+                ),
+                "velodyne_sweep_us": sweep_us,
+            },
         )
-
-        half_sweep = VELODYNE_SWEEP_US // 2
-        last_start = last_end = -1
+        accounting = FrameAccounting(source_frames=source_frames, window="segment")
+        accounting.drop("outside_window", source_frames - len(frames))
         for frame in tqdm.tqdm(frames, desc=f"Process {LIDAR_ID}"):
             t = int(frame_ts_us[frame])
-            start_us, end_us = t - half_sweep, t + half_sweep
-            if start_us <= last_start or end_us <= last_end:
-                self.logger.warning(f"{LIDAR_ID} frame {frame}: non-increasing timestamp, skipped")
-                continue
-            if not (start_us in sequence_timestamp_interval_us and end_us in sequence_timestamp_interval_us):
-                self.logger.warning(f"{LIDAR_ID} frame {frame}: outside the sequence interval, skipped")
-                continue
-            last_start, last_end = start_us, end_us
-
+            start_us = t - sweep_us // 2
+            end_us = start_us + sweep_us
             points = read_velodyne_scan(lidar_dir / "data" / f"{frame:010d}.bin")
+            if not len(points):
+                raise ValueError(f"{LIDAR_ID} frame {frame}: empty scan {lidar_dir / 'data' / f'{frame:010d}.bin'}")
             point_ts_us = velodyne_point_timestamps_us(points, start_us, end_us)
             direction, distance_m, keep = points_to_rays(points[:, :3].astype(np.float64), MIN_RANGE_M)
             intensity = np.clip(points[keep, 3], 0.0, 1.0).astype(np.float32)
@@ -423,8 +750,10 @@ class Kitti360Converter4(FileBasedDataConverter):
                 intensity=intensity.reshape(1, -1),
                 frame_timestamps_us=np.array([start_us, end_us], dtype=np.uint64),
                 generic_data={},
-                generic_meta_data={"kitti360_frame_index": frame},
+                generic_meta_data={"kitti360_frame_index": frame, "kitti360_frame_timestamp_us": t},
             )
+            accounting.keep()
+        lidar_writer.set_generic_data({}, meta_data={"frame_accounting": accounting.to_meta()})
 
     # -------------------------------------------------------------------------
     # Cameras
@@ -506,12 +835,14 @@ class Kitti360Converter4(FileBasedDataConverter):
             )
 
             image_dir = self.root_dir / "data_2d_raw" / sequence_id / camera_name / image_subdir
+            source_frames = len(list_frame_indices(image_dir, ".png"))
+            accounting = FrameAccounting(source_frames=source_frames, window="segment")
+            accounting.drop("outside_window", source_frames - len(camera_frames[camera_id]))
             last_ts = -1
             for frame in tqdm.tqdm(camera_frames[camera_id], desc=f"Process {camera_id}"):
                 ts = int(camera_ts_us[camera_id][frame])
                 if ts <= last_ts or ts not in sequence_timestamp_interval_us:
-                    self.logger.warning(f"{camera_id} frame {frame}: non-increasing / out-of-range timestamp, skipped")
-                    continue
+                    raise ValueError(f"{camera_id} frame {frame}: non-increasing / out-of-range timestamp {ts}")
                 last_ts = ts
                 with (image_dir / f"{frame:010d}.png").open("rb") as f:
                     image_binary = f.read()
@@ -522,36 +853,30 @@ class Kitti360Converter4(FileBasedDataConverter):
                     generic_data={},
                     generic_meta_data={"kitti360_frame_index": frame},
                 )
+                accounting.keep()
+            camera_writer.set_generic_data({}, meta_data={"frame_accounting": accounting.to_meta()})
 
     # -------------------------------------------------------------------------
     # Cuboids
     # -------------------------------------------------------------------------
 
-    def _decode_cuboids(
+    def _cuboid_observations(
         self,
-        sequence_id: str,
-        store_writer: SequenceComponentGroupsWriter,
-        component_groups: ComponentGroupAssignments,
+        drive: str,
+        frames: np.ndarray,
         frame_ts_us: np.ndarray,
-        first_frame: int,
-        last_frame: int,
         T_rig_world: np.ndarray,
         pose_timestamps_us: np.ndarray,
         T_world_global_world: np.ndarray,
-        sequence_timestamp_interval_us: HalfClosedInterval,
-    ) -> None:
-        """Store dynamic boxes per frame and static boxes for the frames near the ego in their window."""
-        bbox_path = self.root_dir / "data_3d_bboxes" / self.bbox_set / f"{sequence_id}.xml"
+    ) -> Tuple[List[CuboidTrackObservation], List[int]]:
+        """Dynamic boxes at their frame and static boxes at the segment frames inside their window near the ego,
+        relative to world_global; also the segment frame times without any box."""
+        bbox_path = self.root_dir / "data_3d_bboxes" / self.bbox_set / f"{drive}.xml"
+        frame_ts = frame_ts_us[frames]
         if not bbox_path.exists():
             self.logger.info(f"No 3D boxes at {bbox_path}")
-            return
-        boxes = read_boxes(bbox_path)
-
-        # Frames whose timestamp lies in the sequence interval, and the ego position (KITTI-360 world) there
-        frames = np.arange(first_frame, min(last_frame, len(frame_ts_us) - 1) + 1)
-        frame_ts = frame_ts_us[frames]
-        frames_ok = np.array([int(t) in sequence_timestamp_interval_us for t in frame_ts])
-        frames, frame_ts = frames[frames_ok], frame_ts[frames_ok]
+            return [], [int(t) for t in frame_ts]
+        boxes: List[Kitti360Box] = _cached_boxes(str(bbox_path))
         frame_ts_of = dict(zip(frames.tolist(), frame_ts.tolist()))
         T_world_global_rig = se3_inverse(T_world_global_world) @ PoseInterpolator(
             T_rig_world.astype(np.float64), pose_timestamps_us
@@ -560,15 +885,15 @@ class Kitti360Converter4(FileBasedDataConverter):
 
         observations: List[CuboidTrackObservation] = []
         n_dynamic = n_static = 0
-        for box in tqdm.tqdm(boxes, desc="Process cuboids"):
+        for box in boxes:
             bbox3 = BBox3.from_array(box_to_bbox3_array(box))
             if box.frame >= 0:
                 ts_list = [frame_ts_of[box.frame]] if box.frame in frame_ts_of else []
                 n_dynamic += len(ts_list)
             else:
-                in_window = (frames >= box.start_frame) & (frames <= box.end_frame)
-                near = np.linalg.norm(ego_xy - box.centroid[:2], axis=1) <= self.static_box_radius_m
-                ts_list = frame_ts[in_window & near].tolist()
+                ts_list = [
+                    frame_ts_of[int(f)] for f in static_box_frames(box, frames, ego_xy, self.static_box_radius_m)
+                ]
                 n_static += len(ts_list)
             for ts in ts_list:
                 observations.append(
@@ -582,14 +907,15 @@ class Kitti360Converter4(FileBasedDataConverter):
                         source=LabelSource.EXTERNAL,
                     )
                 )
+        labelled = {o.timestamp_us for o in observations}
+        empty = [int(t) for t in frame_ts if int(t) not in labelled]
+        self.logger.info(f"{n_dynamic} dynamic and {n_static} static cuboid observations, {len(empty)} empty frames")
+        return observations, empty
 
-        if observations:
-            store_writer.register_component_writer(
-                CuboidsComponent.Writer,
-                "default",
-                component_groups.cuboid_track_observations_component_group,
-            ).store_observations(observations)
-        self.logger.info(f"Stored {n_dynamic} dynamic and {n_static} static cuboid observations")
+
+@functools.lru_cache(maxsize=4)
+def _cached_boxes(path: str) -> List[Kitti360Box]:
+    return read_boxes(UPath(path))
 
 
 # -----------------------------------------------------------------------------
@@ -603,13 +929,14 @@ class Kitti360Converter4(FileBasedDataConverter):
     "--sequence-id",
     multiple=True,
     type=str,
-    help="KITTI-360 sequence(s) to convert, e.g. 2013_05_28_drive_0003_sync (multiple value option; all if not specified)",
+    help="KITTI-360 drive(s) (all their segments) or segment(s) <drive>_<first frame:06d> to convert, e.g. "
+    "2013_05_28_drive_0003_sync or 2013_05_28_drive_0003_sync_000002 (multiple value option; all if not specified)",
 )
 @click.option(
     "--sequence-list",
     type=str,
     default=None,
-    help="Text file with one sequence id per line (e.g. tools/data_converter/kitti360/valid_scenes.txt)",
+    help="Text file with one drive or segment id per line (e.g. tools/data_converter/kitti360/valid_segments.txt)",
 )
 @click.option(
     "--store-type",
@@ -636,7 +963,7 @@ class Kitti360Converter4(FileBasedDataConverter):
     "--max-frames",
     type=click.IntRange(min=1),
     default=None,
-    help="Convert at most this many frames (starting at the first posed frame); default: full sequence",
+    help="Convert at most this many frames of each segment (smoke tests); default: the full segment",
 )
 @click.option(
     "--bbox-set",
@@ -663,6 +990,51 @@ class Kitti360Converter4(FileBasedDataConverter):
     default=True,
     help="Convert the MEI fisheyes image_02 / image_03 as OpenCV fisheye cameras (fitted model)",
 )
+@click.option(
+    "--segment-seconds",
+    type=click.FloatRange(min=0.0),
+    default=20.0,
+    show_default=True,
+    help="Segment length; 0 = one segment per run",
+)
+@click.option(
+    "--min-segment-seconds",
+    type=click.FloatRange(min=0.0),
+    default=10.0,
+    show_default=True,
+    help="Shortest segment: shorter tails merge into the previous segment, shorter runs are dropped",
+)
+@click.option(
+    "--max-pose-gap-seconds",
+    type=click.FloatRange(min=0.0),
+    default=1.0,
+    show_default=True,
+    help="Bridge pose gaps up to this length (explicit poses), split the drive at longer ones",
+)
+@click.option(
+    "--gap-interpolation",
+    type=click.Choice(["oxts-speed", "linear"]),
+    default="oxts-speed",
+    show_default=True,
+    help="Poses inside bridged gaps: timed by the OXTS speed along the chord, or linear in time",
+)
+@click.option(
+    "--label-coverage",
+    type=click.Choice(["auto", "semantic-windows", "static-boxes", "none"]),
+    default="auto",
+    show_default=True,
+    help="Keep frames inside the annotation windows (auto: semantic windows, else static-box windows); none: all",
+)
+@click.option(
+    "--velodyne-sweep-us",
+    type=click.IntRange(min=0),
+    default=0,
+    show_default=True,
+    help="Velodyne revolution duration; 0 = the drive's frame period (~104.6 ms), 100000 = the old timing",
+)
+@click.option("--segment-table", type=str, default=None, help="Write the segment plan TSV (and .dropped.tsv) here")
+@click.option("--plan-only", is_flag=True, default=False, help="Write the segment plan and convert nothing")
+@public_converter_options
 @click.pass_context
 def kitti360_v4(ctx, sequence_ids, **kwargs):
     """KITTI-360 conversion (V4 format)"""

@@ -17,7 +17,11 @@ load("@ncore_pip_deps//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 load("//bazel/pytest:defs.bzl", "pytest_test")
 
-exports_files(["valid_scenes.txt"])
+exports_files([
+    "convert_args_ncorev2.txt",
+    "valid_scenes.txt",
+    "valid_segments.txt",
+])
 
 # KITTI-360 specific utilities: sensor maps, calibration / pose / box readers
 py_library(
@@ -37,6 +41,7 @@ py_library(
     srcs = [
         "converter.py",
     ],
+    data = ["rig_origin.json"],
     # used by //tools/data_converter:smoke_test
     visibility = ["//tools/data_converter:__pkg__"],
     deps = [
@@ -78,6 +83,9 @@ pytest_test(
         requirement("parameterized"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
+        "//tools/data_converter:pylib_converter_test_utils",
+        "//tools/data_converter:pylib_converter_utils",
+        "//tools/data_converter:pylib_validate_sequence",
     ],
 )
 
@@ -90,5 +98,6 @@ pytest_test(
         ":pylib_utils",
         requirement("numpy"),
         requirement("scipy"),
+        requirement("universal_pathlib"),
     ],
 )
