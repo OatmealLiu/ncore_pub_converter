@@ -24,7 +24,7 @@ import os
 import tempfile
 import unittest
 
-from typing import Literal
+from typing import Any, Dict, Literal, cast
 
 import numpy as np
 
@@ -98,6 +98,7 @@ class TestAimotiveConverter(unittest.TestCase):
             sequence_ids=(cls.sequence_id,),
             store_type=cls.store_type,
             zarr_format=cls.zarr_format,
+            trim_to_labels=False,  # the whole clip, to compare against all source frames
         )
         AimotiveConverter4.convert(config)
 
@@ -244,6 +245,63 @@ class TestAimotiveConverter(unittest.TestCase):
         if not total:
             self.skipTest("no cuboids near the ego vehicle")
         self.assertGreater(occupied / total, 0.8, f"only {occupied}/{total} near cuboids contain >5 lidar points")
+
+
+class TestAimotiveTrimmedToLabels(unittest.TestCase):
+    """By default only the clip's longest run of labelled frames is converted, labelled from start to end."""
+
+    @classmethod
+    def setUpClass(cls):
+        aimotive_dir = os.environ.get("AIMOTIVE_DIR")
+        if aimotive_dir is None:
+            raise unittest.SkipTest("AIMOTIVE_DIR not set -- skipping aiMotive integration tests")
+        clips = find_clips(UPath(aimotive_dir))
+        valid = [name for name, clip_dir in clips.items() if is_valid_clip(clip_dir)]
+        sequence_id = os.environ.get("AIMOTIVE_SEQUENCE", valid[0])
+        cls._tempdir = tempfile.TemporaryDirectory(prefix="aimotive_trim_test_")
+        AimotiveConverter4.convert(
+            AimotiveConverter4Config(
+                root_dir=aimotive_dir,
+                output_dir=cls._tempdir.name,
+                no_cameras=False,
+                camera_ids=None,
+                no_lidars=False,
+                lidar_ids=None,
+                no_radars=False,
+                radar_ids=None,
+                verbose=False,
+                debug=False,
+                debug_port=5678,
+                sequence_ids=(sequence_id,),
+                zarr_format=2,
+            )
+        )
+        cls.reader = SequenceComponentGroupsReader([UPath(cls._tempdir.name) / sequence_id / f"{sequence_id}.json"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tempdir.cleanup()
+
+    def test_clip_is_labelled_throughout(self):
+        window = cast(Dict[str, Any], self.reader.generic_meta_data["label_window"])
+        interval = self.reader.sequence_timestamp_interval_us
+        period = int(window["label_period_us"])
+        observations = list(self.reader.open_component_readers(CuboidsComponent.Reader)["default"].get_observations())
+        instants = np.unique([o.timestamp_us for o in observations]).astype(np.int64)
+        self.assertEqual(len(instants), window["label_instants"])
+        self.assertGreaterEqual(window["labelled_s"], 5.0)
+        self.assertLess(int(instants[0]) - interval.start, period // 2)
+        self.assertLess(interval.end - int(instants[-1]), period // 2)
+        self.assertLessEqual(int(np.diff(instants).max()), 1.5 * period)
+        # one frame of every camera per box instant (labels are per camera frame)
+        for camera_id, camera in self.reader.open_component_readers(CameraSensorComponent.Reader).items():
+            ts = camera.frames_timestamps_us[:, 1].astype(np.int64)
+            self.assertEqual(len(ts), len(instants), camera_id)
+            self.assertLess(int(np.abs(ts - instants).max()), period // 2, camera_id)
+        # the trajectory covers exactly the interval
+        poses = list(self.reader.open_component_readers(PosesComponent.Reader).values())[0]
+        _, pose_ts = poses.get_dynamic_pose("rig", "world")
+        self.assertEqual((int(pose_ts[0]), int(pose_ts[-1])), (interval.start, interval.end))
 
 
 if __name__ == "__main__":

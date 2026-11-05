@@ -16,9 +16,10 @@
 """Helpers shared by the file-based NCore V4 dataset converters.
 
 These factor out steps that every converter repeats: extending the ego trajectory to the
-sequence interval, recovering raw per-point-time sensor rays from points that a dataset ships
-already motion-compensated into a world/anchor frame, turning points into ray bundles, reading
-sequence selection lists and writing the sequence meta JSON.
+sequence interval (or cutting it to a sub-range), finding the labelled runs of a recording,
+recovering raw per-point-time sensor rays from points that a dataset ships already
+motion-compensated into a world/anchor frame, turning points into ray bundles, reading sequence
+selection lists and writing the sequence meta JSON.
 """
 
 from __future__ import annotations
@@ -26,7 +27,8 @@ from __future__ import annotations
 import json
 import logging
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -76,6 +78,119 @@ def extend_pose_timeline(
         timestamps_us = np.concatenate([timestamps_us, np.array([seq_end_us], dtype=np.uint64)])
 
     return T_rig_world, timestamps_us
+
+
+def restrict_pose_timeline(
+    T_rig_world: np.ndarray,
+    timestamps_us: np.ndarray,
+    seq_start_us: int,
+    seq_end_us: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Cut a rig -> world trajectory to exactly ``[seq_start_us, seq_end_us]``.
+
+    For sequences trimmed to a sub-range of the recording (e.g. its labelled part): poses outside the
+    range are dropped and boundary poses are added at both ends, interpolated (linear translation,
+    slerp rotation) where the trajectory brackets the boundary and extrapolated as in
+    ``extend_pose_timeline`` otherwise.
+
+    Args:
+        T_rig_world: [N, 4, 4] rig -> world poses (N >= 2), sorted by time
+        timestamps_us: [N] strictly increasing pose timestamps
+        seq_start_us: inclusive sequence start
+        seq_end_us: inclusive sequence end (``HalfClosedInterval.end``)
+
+    Returns:
+        (poses, timestamps) starting / ending exactly at ``seq_start_us`` / ``seq_end_us``, in the input dtype.
+    """
+    assert seq_start_us < seq_end_us, "Empty pose range"
+    dtype = T_rig_world.dtype
+    T_ext, ts_ext = extend_pose_timeline(
+        np.asarray(T_rig_world, dtype=np.float64), timestamps_us, seq_start_us, seq_end_us
+    )
+    ts_ext = ts_ext.astype(np.int64)
+    T_bounds = PoseInterpolator(T_ext, ts_ext).interpolate_to_timestamps(
+        np.array([seq_start_us, seq_end_us], dtype=np.int64), dtype=np.float64
+    )
+    inner = (ts_ext > seq_start_us) & (ts_ext < seq_end_us)
+    T_out = np.concatenate([T_bounds[:1], T_ext[inner], T_bounds[1:]]).astype(dtype)
+    ts_out = np.concatenate([[seq_start_us], ts_ext[inner], [seq_end_us]]).astype(np.uint64)
+    return T_out, ts_out
+
+
+@dataclass(frozen=True)
+class LabelRun:
+    """Annotation instants of a sequence without a gap above the allowed one between consecutive instants."""
+
+    first_us: int
+    last_us: int
+    instants: int
+    period_us: int  # the sequence's annotation period: median spacing of all its instants (0 if fewer than two)
+
+    @property
+    def duration_us(self) -> int:
+        """Time the run covers at the annotation rate (``instants`` periods for evenly spaced instants)."""
+        return self.last_us - self.first_us + self.period_us
+
+    def reaches(self, min_seconds: float) -> bool:
+        """Whether the run lasts ``min_seconds`` (up to half an annotation period of timestamp jitter: a run of exactly
+        ``min_seconds / period`` instants qualifies, one instant fewer does not)."""
+        return self.duration_us + self.period_us // 2 >= round(min_seconds * 1e6)
+
+
+def label_runs(
+    timestamps_us: Sequence[int], max_gap_us: Optional[int] = None, max_gap_periods: float = 1.5
+) -> List[LabelRun]:
+    """Split the annotation instants of a sequence into runs, in time order.
+
+    Consecutive instants more than ``max_gap_us`` apart (default ``max_gap_periods`` annotation periods, i.e.
+    at least one missing annotation) start a new run.
+    """
+    ts = np.unique(np.asarray(timestamps_us, dtype=np.int64))
+    if not len(ts):
+        return []
+    period = int(np.median(np.diff(ts))) if len(ts) > 1 else 0
+    gap = max_gap_us if max_gap_us is not None else max_gap_periods * period
+    cuts = np.flatnonzero(np.diff(ts) > gap) + 1
+    return [LabelRun(int(p[0]), int(p[-1]), len(p), period) for p in np.split(ts, cuts)]
+
+
+def longest_label_run(timestamps_us: Sequence[int], max_gap_periods: float = 1.5) -> Optional[LabelRun]:
+    """The longest run of ``label_runs`` (the earliest of equally long ones), ``None`` without annotations."""
+    runs = label_runs(timestamps_us, max_gap_periods=max_gap_periods)
+    return max(runs, key=lambda r: (r.duration_us, -r.first_us)) if runs else None
+
+
+def label_window_meta(
+    run: LabelRun,
+    source_start_us: int,
+    source_end_us: int,
+    max_label_gap_us: int,
+    min_labelled_s: float,
+    policy: str,
+    **extra: Any,
+) -> Dict[str, Any]:
+    """Sequence meta data recording that a sequence was trimmed to a labelled run (checked by the validator).
+
+    Args:
+        run: the labelled run the sequence keeps
+        source_start_us / source_end_us: time range of the full source recording
+        max_label_gap_us: largest allowed gap between consecutive annotation instants inside the sequence
+        min_labelled_s: minimum run duration the converter required
+        policy: how the run was chosen (e.g. ``longest_run``, ``split_at_holes``)
+        extra: further policy parameters
+    """
+    return {
+        "policy": policy,
+        "source_interval_us": [int(source_start_us), int(source_end_us)],
+        "first_label_us": run.first_us,
+        "last_label_us": run.last_us,
+        "label_instants": run.instants,
+        "label_period_us": run.period_us,
+        "labelled_s": round(run.duration_us / 1e6, 3),
+        "max_label_gap_us": int(max_label_gap_us),
+        "min_labelled_s": float(min_labelled_s),
+        **extra,
+    }
 
 
 def _extrapolate_constant_velocity(T_a: np.ndarray, T_b: np.ndarray, t_a: int, t_b: int, t_target: int) -> np.ndarray:

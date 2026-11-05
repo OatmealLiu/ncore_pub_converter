@@ -1,0 +1,6 @@
+# ONCE clips left out of the conversion (not in valid_scenes.txt), with the measurement that excluded them. The 10
+# labeled sequences are split at recording holes of 5 s or more into clips <sequence>_<part> (HOLE_MIN_US in utils.py),
+# each trimmed to its labelled frames:
+# - labelled_run_s: the clip's labelled run (1 Hz labels) is shorter than 10 s (MIN_LABELLED_SECONDS in converter.py;
+#   the converter does not convert these clips).
+000080_03 labelled_run_s=8.00

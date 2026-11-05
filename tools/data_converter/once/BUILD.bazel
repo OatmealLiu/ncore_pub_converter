@@ -85,6 +85,7 @@ pytest_test(
     srcs = ["utils_test.py"],
     python_versions = ["3.11"],
     deps = [
+        ":pylib",
         ":pylib_utils",
         requirement("numpy"),
         requirement("scipy"),

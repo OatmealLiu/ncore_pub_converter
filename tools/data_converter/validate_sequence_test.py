@@ -230,6 +230,46 @@ class TestCuboidChecks(unittest.TestCase):
         self.assertEqual(self._status("cuboid_heading_vs_motion", parked), WARN)
 
 
+class TestLabelCoverage(unittest.TestCase):
+    """Sequences trimmed to their labelled run must be annotated from start to end"""
+
+    WINDOW = {"policy": "longest_run", "label_period_us": 200_000, "max_label_gap_us": 300_000}
+
+    def _status(self, times_us, start_us=10_000, end_us=990_000, window=WINDOW, lidar_frame_ends=None) -> str:
+        validator = SequenceValidator("unused")
+        validator._judge_label_coverage(
+            [_box("a", t, 0.0) for t in times_us],
+            HalfClosedInterval.from_start_end(start_us, end_us),
+            window,
+            lidar_frame_ends or {},
+        )
+        self.assertEqual(validator.report.checks[-1].name, "label_coverage")
+        return validator.report.checks[-1].status
+
+    def test_trimmed_sequence(self):
+        five_hz = list(range(100_000, 1_000_000, 200_000))  # 0.1 .. 0.9 s
+        self.assertEqual(self._status(five_hz), PASS)
+        # a missing annotation inside, or an unlabelled start / end longer than a period
+        self.assertEqual(self._status(five_hz[:2] + five_hz[3:]), FAIL)
+        self.assertEqual(self._status(five_hz, start_us=-500_000), FAIL)
+        self.assertEqual(self._status(five_hz, end_us=1_500_000), FAIL)
+        # per-box beam times of one sweep (within half a period) are one annotation instant
+        self.assertEqual(self._status(five_hz + [t + 40_000 for t in five_hz]), PASS)
+        # frames labelled without any object, listed by the converter, close the gap
+        gap = five_hz[:2] + five_hz[3:]
+        self.assertEqual(self._status(gap, window={**self.WINDOW, "empty_label_instants_us": [five_hz[2]]}), PASS)
+        # untrimmed sequences only report their coverage
+        self.assertEqual(self._status(five_hz, start_us=-5_000_000, window=None), PASS)
+
+    def test_recording_hole(self):
+        window = {**self.WINDOW, "max_data_gap_us": 5_000_000}
+        five_hz = list(range(100_000, 1_000_000, 200_000))
+        ends = np.array([100_000, 300_000, 900_000])
+        self.assertEqual(self._status(five_hz, window=window, lidar_frame_ends={"lidar": ends}), PASS)
+        ends = np.array([100_000, 300_000, 5_400_000])
+        self.assertEqual(self._status(five_hz, window=window, lidar_frame_ends={"lidar": ends}), FAIL)
+
+
 class TestSequenceValidator(unittest.TestCase):
     def _statuses(self, **kwargs) -> Dict[str, str]:
         with tempfile.TemporaryDirectory() as tmp:

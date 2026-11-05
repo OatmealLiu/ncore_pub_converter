@@ -16,14 +16,15 @@
 """Integration tests for the ONCE data converter (V4 format).
 
 Requires the ONCE_DIR environment variable pointing to a ONCE root directory containing
-``data/<sequence>/``. Set ONCE_SEQUENCE to choose the sequence (default: the first labeled one found).
+``data/<sequence>/``. Set ONCE_SEQUENCE to choose the sequence (default: the first labeled one found); its
+shortest clip (a part between recording holes, trimmed to its labelled frames) is converted.
 """
 
 import os
 import tempfile
 import unittest
 
-from typing import Literal, cast
+from typing import Any, Dict, Literal, cast
 
 import numpy as np
 
@@ -41,9 +42,10 @@ from ncore.impl.data.v4.components import (
     PosesComponent,
     SequenceComponentGroupsReader,
 )
-from tools.data_converter.once.converter import OnceConverter4, OnceConverter4Config
+from tools.data_converter.once.converter import MIN_LABELLED_SECONDS, OnceConverter4, OnceConverter4Config, once_clips
 from tools.data_converter.once.utils import (
     CAMERA_MAP,
+    HOLE_MIN_US,
     INTENSITY_LUT,
     LABELED_SEQUENCES,
     LIDAR_FOLDER,
@@ -75,7 +77,16 @@ class TestOnceConverter(unittest.TestCase):
         assert sequences, f"No labeled ONCE sequences found under {once_dir}/data"
         cls.sequence_id = os.environ.get("ONCE_SEQUENCE", sequences[0])
         cls.seq_json = read_sequence_json(cls.once_root, cls.sequence_id)
-        cls.frames = sorted(cls.seq_json["frames"], key=lambda f: int(f["frame_id"]))
+        all_frames = sorted(cls.seq_json["frames"], key=lambda f: int(f["frame_id"]))
+        clips = [
+            c
+            for c in once_clips(all_frames, cls.sequence_id, HOLE_MIN_US, trim_to_labels=True)
+            if c.run is not None and c.run.reaches(MIN_LABELLED_SECONDS)
+        ]
+        assert clips, f"ONCE sequence {cls.sequence_id} has no clip with a labelled run of {MIN_LABELLED_SECONDS} s"
+        clip = min(clips, key=lambda c: c.stop - c.start)
+        cls.clip_id = clip.clip_id
+        cls.frames = all_frames[clip.start : clip.stop]
 
         cls._tempdir = tempfile.TemporaryDirectory(prefix="once_test_")
         config = OnceConverter4Config(
@@ -90,13 +101,13 @@ class TestOnceConverter(unittest.TestCase):
             verbose=False,
             debug=False,
             debug_port=5678,
-            sequence_ids=(cls.sequence_id,),
+            sequence_ids=(cls.clip_id,),
             store_type=cls.store_type,
             zarr_format=cls.zarr_format,
         )
         OnceConverter4.convert(config)
 
-        meta = UPath(cls._tempdir.name) / cls.sequence_id / f"{cls.sequence_id}.json"
+        meta = UPath(cls._tempdir.name) / cls.clip_id / f"{cls.clip_id}.json"
         cls.reader = SequenceComponentGroupsReader([meta])
         cls.poses = list(cls.reader.open_component_readers(PosesComponent.Reader).values())[0]
         cls.static = dict(cls.poses.get_static_poses())
@@ -116,6 +127,19 @@ class TestOnceConverter(unittest.TestCase):
             if self.lidar.get_frame_generic_meta_data(int(key)).get("once_frame_id") == frame_id:
                 return int(key)
         raise KeyError(frame_id)
+
+    # --- Clip -----------------------------------------------------------------
+
+    def test_clip_is_labelled_and_without_holes(self):
+        """The clip runs from a labelled frame to a labelled frame and has no recording hole inside."""
+        self.assertTrue(self.frames[0].get("annos") and self.frames[-1].get("annos"))
+        frame_ts = np.array([int(f["frame_id"]) * 1000 for f in self.frames], dtype=np.int64)
+        self.assertLess(int(np.diff(frame_ts).max()), HOLE_MIN_US)
+        window = cast(Dict[str, Any], self.reader.generic_meta_data["label_window"])
+        self.assertEqual(window["label_instants"], sum(bool(f.get("annos")) for f in self.frames))
+        self.assertEqual(self.reader.generic_meta_data["once_sequence"], self.sequence_id)
+        interval = self.reader.sequence_timestamp_interval_us
+        self.assertEqual((int(self.pose_ts[0]), int(self.pose_ts[-1])), (interval.start, interval.end))
 
     # --- Poses ----------------------------------------------------------------
 

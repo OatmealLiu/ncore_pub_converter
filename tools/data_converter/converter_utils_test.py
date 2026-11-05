@@ -15,6 +15,7 @@
 
 """Data-free unit tests for the shared converter helpers."""
 
+import json
 import tempfile
 import unittest
 
@@ -24,10 +25,15 @@ from scipy.spatial.transform import Rotation
 
 from ncore.impl.common.transformations import MotionCompensator
 from tools.data_converter.converter_utils import (
+    LabelRun,
     deskew_anchor_points,
     extend_pose_timeline,
+    label_runs,
+    label_window_meta,
+    longest_label_run,
     points_to_rays,
     read_sequence_list,
+    restrict_pose_timeline,
     select_sequence_ids,
     static_pose_mean,
     unique_increasing,
@@ -68,6 +74,70 @@ class TestExtendPoseTimeline(unittest.TestCase):
         T_ext, ts_ext = extend_pose_timeline(T, ts, 0, 100_000)
         self.assertEqual(len(T_ext), 2)
         np.testing.assert_array_equal(ts_ext, ts)
+
+
+class TestRestrictPoseTimeline(unittest.TestCase):
+    def test_interpolates_boundaries_and_drops_outside_poses(self):
+        # rig moving at 10 m/s along x while turning, poses every 100 ms
+        ts = np.arange(0, 600_000, 100_000, dtype=np.uint64)
+        T = np.stack([_pose(0.1 * i, float(i), 0.0) for i in range(len(ts))]).astype(np.float32)
+
+        T_cut, ts_cut = restrict_pose_timeline(T, ts, 150_000, 349_999)
+
+        np.testing.assert_array_equal(ts_cut, [150_000, 200_000, 300_000, 349_999])
+        self.assertEqual(T_cut.dtype, np.float32)
+        np.testing.assert_allclose(T_cut[0][:3, 3], [1.5, 0.0, 0.0], atol=1e-5)
+        np.testing.assert_allclose(T_cut[-1][:3, 3], [3.49999, 0.0, 0.0], atol=1e-4)
+        self.assertAlmostEqual(Rotation.from_matrix(T_cut[0][:3, :3]).as_euler("xyz")[2], 0.15, places=5)
+        np.testing.assert_allclose(T_cut[1:3], T[2:4], atol=1e-6)
+
+    def test_extrapolates_beyond_the_trajectory(self):
+        ts = np.array([0, 100_000], dtype=np.uint64)
+        T = np.stack([_pose(0.0, 0.0, 0.0), _pose(0.0, 1.0, 0.0)])
+        T_cut, ts_cut = restrict_pose_timeline(T, ts, 50_000, 150_000)
+        np.testing.assert_array_equal(ts_cut, [50_000, 100_000, 150_000])
+        np.testing.assert_allclose(T_cut[:, 0, 3], [0.5, 1.0, 1.5], atol=1e-9)
+
+
+class TestLabelRuns(unittest.TestCase):
+    def test_runs_split_at_missing_annotations(self):
+        # 5 Hz annotations with one missing instant after 1.0 s and a long gap after 2.0 s
+        ts = [0, 200_000, 400_000, 600_000, 800_000, 1_000_000, 1_400_000, 1_600_000, 1_800_000, 2_000_000, 5_000_000]
+        runs = label_runs(ts)
+        self.assertEqual(
+            runs,
+            [
+                LabelRun(0, 1_000_000, 6, 200_000),
+                LabelRun(1_400_000, 2_000_000, 4, 200_000),
+                LabelRun(5_000_000, 5_000_000, 1, 200_000),
+            ],
+        )
+        self.assertEqual(runs[0].duration_us, 1_200_000)
+        # 6 instants at 5 Hz reach 1.2 s (also with jitter: 1.198 s), not 1.4 s (7 instants)
+        self.assertTrue(runs[0].reaches(1.2))
+        self.assertTrue(LabelRun(0, 998_000, 6, 200_000).reaches(1.2))
+        self.assertFalse(runs[0].reaches(1.4))
+        self.assertEqual(longest_label_run(ts), runs[0])
+        # an explicit gap allowance keeps the missing instant inside the run
+        self.assertEqual(label_runs(ts, max_gap_us=500_000)[0], LabelRun(0, 2_000_000, 10, 200_000))
+
+    def test_degenerate_inputs(self):
+        self.assertEqual(label_runs([]), [])
+        self.assertIsNone(longest_label_run([]))
+        single = longest_label_run([7, 7])
+        self.assertEqual(single, LabelRun(7, 7, 1, 0))
+        assert single is not None
+        self.assertEqual(single.duration_us, 0)
+        # equally long runs: the earliest wins
+        self.assertEqual(longest_label_run([0, 100, 1_000, 1_100]), LabelRun(0, 100, 2, 100))
+
+    def test_label_window_meta(self):
+        meta = label_window_meta(LabelRun(1_000, 9_000, 5, 2_000), 0, 20_000, 3_000, 5.0, "longest_run", note="x")
+        self.assertEqual(meta["labelled_s"], 0.01)
+        self.assertEqual(meta["source_interval_us"], [0, 20_000])
+        self.assertEqual(meta["max_label_gap_us"], 3_000)
+        self.assertEqual(meta["note"], "x")
+        json.dumps(meta)
 
 
 class TestDeskewAnchorPoints(unittest.TestCase):

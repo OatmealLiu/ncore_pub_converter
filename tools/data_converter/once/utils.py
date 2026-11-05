@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import json
 
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -137,6 +137,34 @@ ONCE_CATEGORY_MAP: Dict[str, str] = {
 
 
 # --- Readers ----------------------------------------------------------------------------------
+
+
+# --- Sequence parts --------------------------------------------------------------------------
+# Recording holes: the released 2 Hz frames have gaps of up to ~15 s without any data (no sweep, image or pose).
+# Consecutive frames at least this far apart split a sequence into parts that are converted separately.
+HOLE_MIN_US = 5_000_000
+
+
+def split_at_holes(frame_ts_us: np.ndarray, hole_min_us: int) -> List[Tuple[int, int]]:
+    """``[start, stop)`` frame index ranges of a sequence's parts between recording holes, in time order.
+
+    A hole is a step of at least ``hole_min_us`` between consecutive (time-sorted) frames.
+    """
+    ts = np.asarray(frame_ts_us, dtype=np.int64)
+    cuts = (np.flatnonzero(np.diff(ts) >= hole_min_us) + 1).tolist()
+    bounds = [0, *cuts, len(ts)]
+    return list(zip(bounds[:-1], bounds[1:]))
+
+
+def part_sequence_id(sequence_id: str, part: int) -> str:
+    """Id of part ``part`` of a sequence split at recording holes: ``<sequence>_<part:02d>``."""
+    return f"{sequence_id}_{part:02d}"
+
+
+def parse_part_sequence_id(clip_id: str) -> Tuple[str, Optional[int]]:
+    """``000076_03`` -> (``000076``, 3); an unsplit sequence id -> (the id, ``None``)."""
+    base, sep, part = clip_id.partition("_")
+    return (base, int(part)) if sep and part.isdigit() else (clip_id, None)
 
 
 def sequence_dir(root_dir: UPath, sequence_id: str) -> UPath:

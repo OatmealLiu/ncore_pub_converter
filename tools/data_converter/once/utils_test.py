@@ -19,6 +19,8 @@ import unittest
 
 import numpy as np
 
+from tools.data_converter.converter_utils import LabelRun
+from tools.data_converter.once.converter import once_clips
 from tools.data_converter.once.utils import (
     INTENSITY_LUT,
     LABELED_SEQUENCES,
@@ -31,7 +33,10 @@ from tools.data_converter.once.utils import (
     camera_trigger_offset_us,
     intensity_from_reflectivity,
     once_box_to_rig_bbox3_array,
+    parse_part_sequence_id,
+    part_sequence_id,
     pose_to_matrix,
+    split_at_holes,
     sweep_block_index,
     sweep_offsets_us,
 )
@@ -117,6 +122,48 @@ class TestOnceUtils(unittest.TestCase):
     def test_splits(self):
         self.assertEqual(len(LABELED_SEQUENCES), 10)
         self.assertFalse(set(LABELED_SEQUENCES) & set(TEST_SEQUENCES))
+
+
+def _frames(times_s, labelled):
+    """ONCE-like frames at the given times [s], annotated at the given frame indices"""
+    return [
+        {"frame_id": str(int(round(t * 1000))), **({"annos": {"names": []}} if i in labelled else {})}
+        for i, t in enumerate(times_s)
+    ]
+
+
+class TestSequenceParts(unittest.TestCase):
+    def test_split_at_holes(self):
+        ts = np.array([0, 500_000, 1_000_000, 7_000_000, 7_500_000, 9_000_000], dtype=np.uint64)
+        self.assertEqual(split_at_holes(ts, 5_000_000), [(0, 3), (3, 6)])
+        self.assertEqual(split_at_holes(ts, 1_500_000), [(0, 3), (3, 5), (5, 6)])
+        self.assertEqual(split_at_holes(ts[:3], 5_000_000), [(0, 3)])
+
+    def test_part_ids(self):
+        self.assertEqual(part_sequence_id("000076", 3), "000076_03")
+        self.assertEqual(parse_part_sequence_id("000076_03"), ("000076", 3))
+        self.assertEqual(parse_part_sequence_id("000112"), ("000112", None))
+
+    def test_clips_trimmed_to_labels(self):
+        # 2 Hz frames labelled at 1 Hz: 20 s, a 13.5 s hole, then 4 s + a 1 s gap (a dropped frame) + 2.5 s whose
+        # labels start at its second frame and stop 3 s before its end
+        times = [0.5 * i for i in range(40)] + [33.0 + 0.5 * i for i in range(8)] + [37.5 + 0.5 * i for i in range(5)]
+        frames = _frames(times, set(range(0, 40, 2)) | {41, 43, 45})
+        clips = once_clips(frames, "000076", 5_000_000, trim_to_labels=True)
+        self.assertEqual([c.clip_id for c in clips], ["000076_00", "000076_01"])
+        first, second = clips
+        self.assertEqual((first.part, first.part_bounds, first.start, first.stop), (0, (0, 40), 0, 39))
+        self.assertEqual(first.run, LabelRun(0, 19_000_000, 20, 1_000_000))
+        # unlabelled frames at both ends of the second part are trimmed
+        self.assertEqual((second.part, second.part_bounds, second.start, second.stop), (1, (40, 53), 41, 46))
+        self.assertEqual(second.run, LabelRun(33_500_000, 35_500_000, 3, 1_000_000))
+        # unsplit: the sequence id; untrimmed: all frames
+        self.assertEqual(
+            [(c.clip_id, c.start, c.stop) for c in once_clips(frames, "000076", 0, True)], [("000076", 0, 46)]
+        )
+        self.assertEqual([(c.start, c.stop) for c in once_clips(frames, "000076", 0, False)], [(0, 53)])
+        # a part without labels has no run
+        self.assertIsNone(once_clips(_frames(times[:3], set()), "000027", 5_000_000, True)[0].run)
 
 
 if __name__ == "__main__":

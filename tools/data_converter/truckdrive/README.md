@@ -40,7 +40,7 @@ bazel run //tools/data_converter/truckdrive -- \
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--sequence-id` | all | Scene folder(s) to convert (repeatable) |
-| `--sequence-list` | None | Text file with one scene id per line (`valid_scenes.txt`: the 757 sequentially labelled train/val scenes with clean poses and annotations; `excluded_scenes.txt` lists the 782 others with the reason) |
+| `--sequence-list` | None | Text file with one scene id per line (`valid_scenes.txt`: the 645 sequentially labelled train/val scenes with clean poses and annotations and a labelled run of at least 10 s; `excluded_scenes.txt` lists the 894 others with the reason) |
 | `--store-type` | itar | Output store format (itar or directory) |
 | `--profile` | separate-sensors | Component group assignment profile |
 | `--sequence-meta/--no-sequence-meta` | enabled | Generate sequence meta JSON |
@@ -49,6 +49,9 @@ bazel run //tools/data_converter/truckdrive -- \
 | `--aeva-extra-fields/--no-aeva-extra-fields` | enabled | Store raw Aeva per-point fields as frame generic data |
 | `--class-taxonomy` | coarse | Cuboid class ids: the 9 coarse devkit classes or the fine-grained `class-id` (snake_cased) |
 | `--keep-ego-vehicle/--drop-ego-vehicle` | drop | Keep the recording truck's own cab / trailer boxes (`ego_cab` / `ego_trailer`) |
+| `--max-pose-residual-m` | 0.5 | Trim end trajectory poses farther off the smooth trajectory; refuse scenes with such poses inside |
+| `--trim-to-labels/--no-trim-to-labels` | enabled | Convert only the scene's longest run of consecutive label instants (see below) |
+| `--min-labelled-seconds` | 10.0 | Scenes whose labelled run is shorter are refused (with `--trim-to-labels`) |
 
 Without `--sequence-id` / `--sequence-list`, every scene folder with poses, annotations, lidar and camera
 archives is converted (the official test scenes have no poses and are skipped). The output sequence id is
@@ -83,8 +86,18 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   measurement) if static boxes within 50 m of the truck deviate from their track position by more than
   0.5 m at the 90th percentile (TruckDrive median 0.42 m, Argoverse 2 0.07 m), if any track jumps > 5 m
   at > 60 m/s between boxes < 0.5 s apart (a `Tracking_ID` reused for different objects; Argoverse 2 has
-  none), or if fewer than 40 % of the boxes near the truck hold lidar points. 757 scenes remain in
-  `valid_scenes.txt`.
+  none), or if fewer than 40 % of the boxes near the truck hold lidar points.
+- **Labelled part**: sequential scenes label a fixed central window only (55 of ~80 samples at 5 Hz in
+  batches 2-10, 75 of 100 in 11-14, 100 / 200 of ~130 / ~260 in 21-44; 64-77 % of the scene), and some
+  scenes only a few samples (raw `annotations.zip` with 1-20 files; most of batches 36 and 40). By default
+  only the longest run of consecutive label instants (no missing instant: gaps <= 1.5 label periods; label
+  instants are annotation files with at least one kept 3D box) is converted. The sequence interval runs
+  from 0.45 label periods before its first instant to max(0.45 periods, camera readout + 10 ms) after its
+  last one (so the rolling-shutter frames of the last labelled sample are complete), and the poses are
+  interpolated at its ends. Scenes whose run is shorter than `--min-labelled-seconds` (10 s) are refused;
+  112 such scenes are listed in `excluded_scenes.txt`. `label_window` in the sequence meta data records
+  the run and the full scene range, and `validate_sequence` checks the coverage (`label_coverage`). 645
+  scenes remain in `valid_scenes.txt`.
 - **Extrinsics**: static, from `calibrations.zip/calib_tf_tree_full.json` (ROS TF; each entry maps child
   points to the parent frame).
 - **Cameras**: Leopard AR0820 cameras, 3848x2168 JPEG. The images are already undistorted (`D = 0`; a
@@ -141,10 +154,11 @@ bazel test //tools/data_converter/truckdrive:pytest_converter_3_11 \
     --test_env=TRUCKDRIVE_DIR=/path/to/TruckDrive/TruckDrive --test_env=TRUCKDRIVE_SCENE=scene_35_34
 ```
 
-The integration test checks that the rig trajectory reproduces `gt_trajectory` @ TF, that the stored
+The integration test converts the whole scene (`--no-trim-to-labels`) and checks that the rig trajectory
+reproduces `gt_trajectory` @ TF, that the stored
 Aeva rays map back to the source joint cloud, the camera rolling-shutter windows, the Ouster sweep
 windows, the radar split (native polar coordinates) and that observed vehicles enclose their lidar
-points.
+points. A second conversion with the defaults checks that the trimmed scene is labelled from start to end.
 
 ## License
 

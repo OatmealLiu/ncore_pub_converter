@@ -52,7 +52,10 @@ from ncore.impl.data_converter.base import FileBasedDataConverter, FileBasedData
 from tools.data_converter.cli import cli
 from tools.data_converter.converter_utils import (
     extend_pose_timeline,
+    label_window_meta,
+    longest_label_run,
     points_to_rays,
+    restrict_pose_timeline,
     select_sequence_ids,
     unique_increasing,
     write_sequence_meta,
@@ -107,6 +110,14 @@ OUSTER_MIN_SWEEP_SPAN_NS = 20_000_000
 # Track-id fallback: ``id`` is accepted as a track id if consecutive same-id boxes move plausibly
 TRACK_ID_MAX_MEDIAN_SPEED_MPS = 15.0
 
+# A scene is trimmed to its longest run of consecutive label instants; shorter runs are not converted
+MIN_LABELLED_SECONDS = 10.0
+# Sequence interval around the labelled run: just under half a label period before the first instant (the box
+# time is the camera readout start), and after the last one at least the camera readout, so the rolling-shutter
+# frames of the last labelled sample are complete
+LABEL_MARGIN_PERIODS = 0.45
+LABEL_MARGIN_AFTER_MIN_US = CAMERA_READOUT_US + 10_000
+
 
 # -----------------------------------------------------------------------------
 # Config
@@ -132,6 +143,10 @@ class TruckDriveConverter4Config(FileBasedDataConverterConfig):
     # Trajectory sanity (see POSE_MAX_RESIDUAL_M): end poses farther off the smooth trajectory are trimmed, scenes
     # still farther off inside are refused
     max_pose_residual_m: float = POSE_MAX_RESIDUAL_M
+    # Convert only the scene's longest run of consecutive label instants (refusing scenes whose run is shorter
+    # than min_labelled_seconds), so the whole converted scene is labelled at its label rate
+    trim_to_labels: bool = True
+    min_labelled_seconds: float = MIN_LABELLED_SECONDS
 
 
 # -----------------------------------------------------------------------------
@@ -167,6 +182,12 @@ class TruckDriveConverter4(FileBasedDataConverter):
     - Cuboids: in the ``velodyne`` (= rig) frame at the Aeva timestamp of the ``sync_key`` minus 27.9 ms (minus
       the median annotation file-name lag in batch 1; see ``box_time_lag_us``), geometric centre, yaw only. Track id = ``<class-id>:<Tracking_ID>``
       (``Tracking_ID`` is numbered per class), falling back to the ``id`` field when it is a stable track id.
+    - Labelled part: sequential scenes label a central window only (e.g. 11 s of 16 s at 5 Hz), some just a few
+      samples. By default (``trim_to_labels``) only the longest run of consecutive label instants (gap <= 1.5
+      label periods) is converted: the interval runs from 0.45 label periods before its first instant to
+      max(0.45 periods, camera readout + 10 ms) after its last one, and the poses are interpolated at its
+      ends. Scenes whose run is shorter than ``min_labelled_seconds`` are refused. ``label_window`` in the
+      sequence meta data records the run and the full scene range.
     """
 
     def __init__(self, config: TruckDriveConverter4Config) -> None:
@@ -181,6 +202,8 @@ class TruckDriveConverter4(FileBasedDataConverter):
         self.class_taxonomy = config.class_taxonomy
         self.keep_ego_vehicle = config.keep_ego_vehicle
         self.max_pose_residual_m = config.max_pose_residual_m
+        self.trim_to_labels = config.trim_to_labels
+        self.min_labelled_seconds = config.min_labelled_seconds
 
         self.logger = logging.getLogger(__name__)
 
@@ -238,13 +261,48 @@ class TruckDriveConverter4(FileBasedDataConverter):
 
         T_aeva_rig = tf.transform(RIG_FRAME, AEVA_REFERENCE_FRAME)  # rig -> aeva
         T_world_rig_scene = T_world_aeva @ T_aeva_rig
-        T_world_world_global = T_world_rig_scene[0].copy()
-        T_rig_world = (se3_inverse(T_world_world_global) @ T_world_rig_scene).astype(np.float32)
-
+        pose_timestamps_us = pose_ts_us
         seq_start_us = int(pose_ts_us[0]) - SEQUENCE_INTERVAL_MARGIN_US
         seq_end_us = int(pose_ts_us[-1]) + SEQUENCE_INTERVAL_MARGIN_US
+
+        # --- Boxes and the labelled run ----------------------------------------------------------
+        box_frames = self._read_box_frames(archive, aeva_ts_by_sync_key)
+        label_window: Optional[Dict[str, Any]] = None
+        if self.trim_to_labels:
+            run = longest_label_run([ts for ts, boxes in box_frames if boxes])
+            if run is None or not run.reaches(self.min_labelled_seconds):
+                labelled_s = run.duration_us / 1e6 if run is not None else 0.0
+                raise ValueError(
+                    f"{sequence_id}: longest run of labelled samples is {labelled_s:.2f} s, shorter than "
+                    f"{self.min_labelled_seconds} s; scene not converted"
+                )
+            margin_before_us = int(LABEL_MARGIN_PERIODS * run.period_us)
+            margin_after_us = max(margin_before_us, LABEL_MARGIN_AFTER_MIN_US)
+            label_window = label_window_meta(
+                run,
+                seq_start_us,
+                seq_end_us,
+                max_label_gap_us=int(1.5 * run.period_us),
+                min_labelled_s=self.min_labelled_seconds,
+                policy="longest_run",
+                margin_before_us=margin_before_us,
+                margin_after_us=margin_after_us,
+            )
+            seq_start_us, seq_end_us = run.first_us - margin_before_us, run.last_us + margin_after_us
+            T_world_rig_scene, pose_timestamps_us = restrict_pose_timeline(
+                T_world_rig_scene, pose_ts_us, seq_start_us, seq_end_us
+            )
+            self.logger.info(
+                f"Labelled run: {run.instants} instants at {1e6 / max(run.period_us, 1):.1f} Hz, "
+                f"{run.duration_us / 1e6:.2f} s of {(label_window['source_interval_us'][1] - label_window['source_interval_us'][0]) / 1e6:.2f} s"
+            )
         interval = HalfClosedInterval.from_start_end(seq_start_us, seq_end_us)
-        T_rig_world, pose_timestamps_us = extend_pose_timeline(T_rig_world, pose_ts_us, seq_start_us, interval.end)
+
+        T_world_world_global = T_world_rig_scene[0].copy()
+        T_rig_world = (se3_inverse(T_world_world_global) @ T_world_rig_scene).astype(np.float32)
+        T_rig_world, pose_timestamps_us = extend_pose_timeline(
+            T_rig_world, pose_timestamps_us, seq_start_us, interval.end
+        )
 
         # --- Sensors present in this scene -------------------------------------------------
         calibrations_zip = archive.zip("calibrations")
@@ -288,6 +346,7 @@ class TruckDriveConverter4(FileBasedDataConverter):
                 "truckdrive_batch": int(sequence_id.split("_")[1]),
                 "time_offset_us": TIME_OFFSET_US,  # timestamps_us = scene-relative ns / 1000 + time_offset_us
                 "world_global": "truckdrive:scene_world",
+                **({"label_window": label_window} if label_window is not None else {}),
             },
         )
         poses_writer = store_writer.register_component_writer(
@@ -357,9 +416,7 @@ class TruckDriveConverter4(FileBasedDataConverter):
         if radar_ids:
             self._decode_radars(archive, tf, store_writer, poses_writer, component_groups, radar_ids, interval)
 
-        self._decode_cuboids(
-            archive, store_writer, component_groups, aeva_ts_by_sync_key, T_rig_world, pose_timestamps_us
-        )
+        self._decode_cuboids(box_frames, store_writer, component_groups, interval, T_rig_world, pose_timestamps_us)
 
         # --- Finalize --------------------------------------------------------------------
         ncore_4_paths = store_writer.finalize()
@@ -711,18 +768,15 @@ class TruckDriveConverter4(FileBasedDataConverter):
     # Cuboids
     # -------------------------------------------------------------------------
 
-    def _decode_cuboids(
-        self,
-        archive: SceneArchive,
-        store_writer: SequenceComponentGroupsWriter,
-        component_groups: ComponentGroupAssignments,
-        aeva_ts_by_sync_key: Dict[int, int],
-        T_rig_world: np.ndarray,
-        pose_timestamps_us: np.ndarray,
-    ) -> None:
-        """Boxes in the rig (``velodyne``) frame at the Aeva timestamp of their sync key minus the scene's box time lag
-        (``box_time_lag_us``: 27.9 ms, or the median annotation file-name lag where those lags are irregular, as in
-        batch 1). Annotations of sync keys without a trajectory pose are skipped.
+    def _read_box_frames(
+        self, archive: SceneArchive, aeva_ts_by_sync_key: Dict[int, int]
+    ) -> List[Tuple[int, List[Tuple[Dict, str, np.ndarray]]]]:
+        """``(box time, kept boxes)`` per annotation file of a sync key with a trajectory pose, in time order.
+
+        Boxes are in the rig (``velodyne``) frame at the Aeva timestamp of their sync key minus the scene's box time
+        lag (``box_time_lag_us``: 27.9 ms, or the median annotation file-name lag where those lags are irregular, as
+        in batch 1). Kept boxes: a mapped (not DontCare / ego) class and valid 3D. Annotations of sync keys without a
+        trajectory pose are skipped.
         """
         frames: List[Tuple[int, List[Tuple[Dict, str, np.ndarray]]]] = []
         members = archive.members("annotations", f"{BBOX_DIR}/", ".json")
@@ -750,6 +804,24 @@ class TruckDriveConverter4(FileBasedDataConverter):
             frames.append((ts_us, boxes))
         if missing_pose:
             self.logger.warning(f"Skipped {missing_pose} annotation files without a trajectory pose")
+        return sorted(frames, key=lambda f: f[0])
+
+    def _decode_cuboids(
+        self,
+        box_frames: List[Tuple[int, List[Tuple[Dict, str, np.ndarray]]]],
+        store_writer: SequenceComponentGroupsWriter,
+        component_groups: ComponentGroupAssignments,
+        interval: HalfClosedInterval,
+        T_rig_world: np.ndarray,
+        pose_timestamps_us: np.ndarray,
+    ) -> None:
+        """Store the boxes of the annotation files inside the sequence interval (see ``_read_box_frames``)."""
+        frames = [(ts_us, boxes) for ts_us, boxes in box_frames if ts_us in interval]
+        outside = sum(len(boxes) for ts_us, boxes in box_frames if ts_us not in interval)
+        if outside:
+            # expected when the scene is trimmed to its labelled run
+            log = self.logger.info if self.trim_to_labels else self.logger.warning
+            log(f"Skipped {outside} boxes outside the sequence time range")
 
         use_id_as_track = self._id_is_stable_track(frames, T_rig_world, pose_timestamps_us)
 
@@ -902,6 +974,21 @@ class TruckDriveConverter4(FileBasedDataConverter):
     default=POSE_MAX_RESIDUAL_M,
     show_default=True,
     help="Trim end trajectory poses farther than this off the smooth trajectory; refuse scenes with such poses inside",
+)
+@click.option(
+    "trim_to_labels",
+    "--trim-to-labels/--no-trim-to-labels",
+    default=True,
+    show_default=True,
+    help="Convert only the longest run of consecutive labelled samples (shorter runs than "
+    "--min-labelled-seconds are refused), so the converted sequence is labelled throughout",
+)
+@click.option(
+    "--min-labelled-seconds",
+    type=float,
+    default=MIN_LABELLED_SECONDS,
+    show_default=True,
+    help="Minimum duration of the labelled run with --trim-to-labels",
 )
 @click.pass_context
 def truckdrive_v4(ctx, sequence_ids, **kwargs):

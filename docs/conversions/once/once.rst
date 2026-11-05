@@ -21,8 +21,8 @@ timestamps.
 Ego Poses
 ^^^^^^^^^
 ONCE gives one lidar pose per frame in a sequence-local, odometry-like world frame. The rig is the
-lidar frame (x left, y backward, z up) re-axed to x forward, y left, z up. The first rig pose is stored
-as the static ``world -> world_global`` pose.
+lidar frame (x left, y backward, z up) re-axed to x forward, y left, z up. The rig pose at the start of a
+clip is stored as the static ``world -> world_global`` pose.
 
 LiDAR Sensor
 ^^^^^^^^^^^^
@@ -50,6 +50,16 @@ Cuboids
 The boxes were annotated on the raw sweep in the lidar frame, so each box is stored in the ``rig`` frame
 at the time the beam passed its centre. ONCE has no track ids; every observation gets a unique id, so
 the cuboids are suitable for detection but not for tracking.
+
+Clips
+^^^^^
+The released frames have recording holes: steps of 1-15.5 s between consecutive frames without any data
+(no sweep, image, pose or label). Sequences are split at holes of 5 s or more into clips
+``<sequence>_<part:02d>`` (unsplit sequences keep their id), and each clip runs from its first to its last
+labelled frame; clips with less than 10 s of labels are not converted. Every converted clip therefore has
+2 Hz sensor data with 1 Hz labels from start to end and no hole of 5 s or more (shorter holes of one or a
+few dropped frames remain). ``label_window`` in the sequence meta data records the labelled run, the hole
+threshold and the full sequence range.
 
 Usage
 -----

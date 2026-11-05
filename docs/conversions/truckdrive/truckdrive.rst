@@ -33,8 +33,18 @@ obstructions) do not stay in place in the world (90th percentile of their deviat
 above 2 m, against ~0.6 m in a typical scene): broken trajectories or track ids reused for different objects.
 Another 631 scenes are excluded for annotation quality: static boxes within 50 m of the truck deviating from their
 track position by more than 0.5 m (90th percentile), any track id reused for a different object (a jump of more
-than 5 m at over 60 m/s), or fewer than 40 % of the near boxes holding lidar points. This leaves 757 of the 1,539
-sequentially labelled train / val scenes; ``excluded_scenes.txt`` lists the others with the measurement.
+than 5 m at over 60 m/s), or fewer than 40 % of the near boxes holding lidar points.
+
+Labelled Part
+^^^^^^^^^^^^^
+Sequential scenes label a fixed central window only (64-77 % of the scene, e.g. 55 of ~80 samples at 5 Hz in
+batches 2-10), and some just a few samples. Only the longest run of consecutive label instants is converted:
+the sequence interval runs from 0.45 label periods before its first instant to max(0.45 periods, camera
+readout + 10 ms) after its last one, and the poses are interpolated at its ends, so a converted scene is
+labelled from start to end at its label rate (5 or 10 Hz). Scenes whose run is shorter than 10 s are not
+converted (112 scenes). This leaves 645 of the 1,539 sequentially labelled train / val scenes;
+``excluded_scenes.txt`` lists the others with the measurement. ``label_window`` in the sequence meta data
+records the run and the full scene range.
 
 Camera Sensors
 ^^^^^^^^^^^^^^

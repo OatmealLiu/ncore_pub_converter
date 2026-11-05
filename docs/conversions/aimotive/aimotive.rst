@@ -21,8 +21,8 @@ poses and tracked 3D boxes. All modalities share one host clock.
 Ego Poses
 ^^^^^^^^^
 The INS body -> ECEF pose is given per 15 Hz camera frame. The rig is the aiMotive body frame (x
-forward, y left, z up); the first pose is stored as the static ``world -> world_global`` pose, so
-``world_global`` is ECEF.
+forward, y left, z up); the pose at the start of the clip is stored as the static
+``world -> world_global`` pose, so ``world_global`` is ECEF.
 
 Camera Sensors
 ^^^^^^^^^^^^^^
@@ -54,6 +54,15 @@ Cuboids
 ^^^^^^^
 Boxes are stored relative to ``rig`` at the box timestamp with their full orientation; ``ObjectId`` is
 the track id and the 14 aiMotive classes are kept (snake_cased).
+
+Labelled Part
+^^^^^^^^^^^^^
+The 3D labels cover a contiguous middle part of each clip (median 63 % of the camera frames). Only the
+longest run of consecutive labelled frames is converted, from just under half a frame before its first to
+just under half a frame after its last box instant, so every camera and radar frame of a converted clip has
+boxes at its time; the lidar stream is cut at the interval and the poses are interpolated at its ends.
+Clips with less than 5 s of labels are not converted (one clip, listed in ``excluded_scenes.txt``), which
+leaves 175 clips. ``label_window`` in the sequence meta data records the run and the full clip range.
 
 Usage
 -----

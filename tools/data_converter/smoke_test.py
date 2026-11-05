@@ -78,14 +78,15 @@ SMOKE_CASES: Dict[str, SmokeCase] = {
         ("--split", "val", "--log-id", "02678d04-cc9f-3148-9f95-1ba66347dff9"),
     ),
     "cadc": SmokeCase("cadc/cadcd", "cadc-v4", "2019_02_27_0047", ("--sequence-id", "2019_02_27_0047")),
-    "once": SmokeCase("once", "once-v4", "000201", ("--sequence-id", "000201")),
+    # a clip of a sequence split at recording holes (000201 has three holes > 5 s)
+    "once": SmokeCase("once", "once-v4", "000201_02", ("--sequence-id", "000201_02")),
     "kitti360": SmokeCase(
         "kitti360/KITTI-360",
         "kitti360-v4",
         "2013_05_28_drive_0003_sync",
         ("--sequence-id", "2013_05_28_drive_0003_sync", "--max-frames", "60"),
     ),
-    "truckdrive": SmokeCase("TruckDrive/TruckDrive", "truckdrive-v4", "scene_23_79", ("--sequence-id", "scene_23_79")),
+    "truckdrive": SmokeCase("TruckDrive/TruckDrive", "truckdrive-v4", "scene_35_34", ("--sequence-id", "scene_35_34")),
 }
 
 

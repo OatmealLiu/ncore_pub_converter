@@ -24,7 +24,7 @@ import os
 import tempfile
 import unittest
 
-from typing import Dict, cast
+from typing import Any, Dict, cast
 
 import numpy as np
 
@@ -96,6 +96,7 @@ class TestTruckDriveConverter(unittest.TestCase):
             debug_port=5678,
             sequence_ids=(cls.scene,),
             zarr_format=2,
+            trim_to_labels=False,  # the whole scene, to compare against the full trajectory and all source data
         )
         TruckDriveConverter4.convert(config)
 
@@ -329,6 +330,60 @@ class TestTruckDriveConverter(unittest.TestCase):
         self.assertIn("aeva_time_offset_us", reader.get_frame_generic_data_names(ts))
         self.assertEqual(reader.generic_meta_data["per_point_time"], "unknown")
         self.assertEqual(AEVA_COL["sensor_id"], 7)
+
+
+class TestTruckDriveTrimmedToLabels(unittest.TestCase):
+    """By default only the scene's longest run of label instants is converted, labelled from start to end."""
+
+    @classmethod
+    def setUpClass(cls):
+        truckdrive_dir = os.environ.get("TRUCKDRIVE_DIR")
+        if truckdrive_dir is None:
+            raise unittest.SkipTest("TRUCKDRIVE_DIR not set -- skipping TruckDrive integration tests")
+        scene = os.environ.get("TRUCKDRIVE_SCENE") or list_scenes(UPath(truckdrive_dir))[0]
+        cls._tempdir = tempfile.TemporaryDirectory(prefix="truckdrive_trim_test_")
+        TruckDriveConverter4.convert(
+            TruckDriveConverter4Config(
+                root_dir=truckdrive_dir,
+                output_dir=cls._tempdir.name,
+                no_cameras=False,
+                camera_ids=None,
+                no_lidars=False,
+                lidar_ids=None,
+                no_radars=False,
+                radar_ids=None,
+                verbose=False,
+                debug=False,
+                debug_port=5678,
+                sequence_ids=(scene,),
+                zarr_format=2,
+                min_labelled_seconds=0.0,  # any scene with labels
+            )
+        )
+        cls.reader = SequenceComponentGroupsReader([UPath(cls._tempdir.name) / scene / f"{scene}.json"])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tempdir.cleanup()
+
+    def test_scene_is_labelled_throughout(self):
+        window = cast(Dict[str, Any], self.reader.generic_meta_data["label_window"])
+        interval = self.reader.sequence_timestamp_interval_us
+        period = int(window["label_period_us"])
+        observations = list(self.reader.open_component_readers(CuboidsComponent.Reader)["default"].get_observations())
+        instants = np.unique([o.timestamp_us for o in observations]).astype(np.int64)
+        self.assertEqual(len(instants), window["label_instants"])
+        self.assertLess(int(instants[0]) - interval.start, period // 2)
+        self.assertLess(interval.end - int(instants[-1]), max(period // 2, CAMERA_READOUT_US + 20_000))
+        self.assertLessEqual(int(np.diff(instants).max()), 1.5 * period)
+        # every camera has a frame starting at each box instant (the box time is the camera readout start)
+        for camera_id, camera in self.reader.open_component_readers(CameraSensorComponent.Reader).items():
+            starts = camera.frames_timestamps_us[:, 0].astype(np.int64)
+            nearest = np.abs(starts[None, :] - instants[:, None]).min(axis=1)
+            self.assertLess(int(np.median(nearest)), 20_000, camera_id)
+        poses = list(self.reader.open_component_readers(PosesComponent.Reader).values())[0]
+        _, pose_ts = poses.get_dynamic_pose("rig", "world")
+        self.assertEqual((int(pose_ts[0]), int(pose_ts[-1])), (interval.start, interval.end))
 
 
 if __name__ == "__main__":

@@ -75,7 +75,10 @@ from tools.data_converter.aimotive.utils import (
 from tools.data_converter.cli import cli
 from tools.data_converter.converter_utils import (
     extend_pose_timeline,
+    label_window_meta,
+    longest_label_run,
     points_to_rays,
+    restrict_pose_timeline,
     select_sequence_ids,
     write_sequence_meta,
 )
@@ -86,6 +89,9 @@ MIN_RANGE_M = 0.1
 
 # Minimum number of points for a (partial) lidar revolution at the clip boundaries to be stored
 MIN_POINTS_PER_REVOLUTION = 1000
+
+# A clip is trimmed to its longest run of consecutive labelled camera frames; shorter runs are not converted
+MIN_LABELLED_SECONDS = 5.0
 
 
 # -----------------------------------------------------------------------------
@@ -102,6 +108,10 @@ class AimotiveConverter4Config(FileBasedDataConverterConfig):
     store_type: Literal["itar", "directory"] = "itar"
     component_group_profile: Literal["default", "separate-sensors", "separate-all"] = "separate-sensors"
     store_sequence_meta: bool = True
+    # Convert only the clip's longest run of consecutive labelled frames (refusing clips whose run is shorter than
+    # min_labelled_seconds), so every camera frame of a converted clip is labelled
+    trim_to_labels: bool = True
+    min_labelled_seconds: float = MIN_LABELLED_SECONDS
 
 
 # -----------------------------------------------------------------------------
@@ -135,6 +145,14 @@ class AimotiveConverter4(FileBasedDataConverter):
     - Radar (two Smartmicro): spherical targets in the sensor frame, one frame per camera frame.
     - Cuboids: in the body frame at the box ``Timestamp`` (stored relative to ``rig``), geometric centre,
       length / width / height, full rotation; ``ObjectId`` is the track id.
+    - Labelled part: the 3D labels cover a contiguous middle part of each clip's camera frames (median 63 %).
+      By default (``trim_to_labels``) only the longest run of consecutive labelled frames (in box time; a few
+      clips' box Timestamps are one camera frame early throughout) is converted: the sequence interval runs
+      from just under half a frame before its first to just under half a frame after its last box instant, so
+      every stored camera frame has boxes at its time; the lidar stream is cut at the interval
+      (partial revolutions at both ends) and the poses are interpolated at its ends. Clips whose run is
+      shorter than ``min_labelled_seconds`` are refused. ``label_window`` in the sequence meta data records
+      the run, the full clip range and the labelled frames without any object (``empty_label_instants_us``).
     """
 
     def __init__(self, config: AimotiveConverter4Config) -> None:
@@ -143,6 +161,8 @@ class AimotiveConverter4(FileBasedDataConverter):
         self.component_group_profile = config.component_group_profile
         self.store_type = config.store_type
         self.store_sequence_meta = config.store_sequence_meta
+        self.trim_to_labels = config.trim_to_labels
+        self.min_labelled_seconds = config.min_labelled_seconds
 
         self.logger = logging.getLogger(__name__)
 
@@ -200,8 +220,45 @@ class AimotiveConverter4(FileBasedDataConverter):
         data_ts_ns = [clock(fid) for fid in clip_frame_ids]
         if lidar_stream is not None and len(lidar_stream.timestamp_ns):
             data_ts_ns += [int(lidar_stream.timestamp_ns[0]), int(lidar_stream.timestamp_ns[-1])]
-        data_ts_ns += [t for t, _ in box_frames]
+        data_ts_ns += [t for _, t, _ in box_frames]
         data_start_ns, data_end_ns = min(data_ts_ns), max(data_ts_ns)
+
+        # --- Labelled run (in box time: a few clips' box Timestamps are one camera frame early) -------
+        label_window: Optional[Dict[str, Any]] = None
+        if self.trim_to_labels:
+            run = longest_label_run([t // 1000 for _, t, _ in box_frames])
+            if run is None or not run.reaches(self.min_labelled_seconds):
+                labelled_s = run.duration_us / 1e6 if run is not None else 0.0
+                raise ValueError(
+                    f"{sequence_id}: longest run of labelled frames is {labelled_s:.2f} s, shorter than "
+                    f"{self.min_labelled_seconds} s; clip not converted"
+                )
+            # just under half a camera frame around the box instants: the camera / radar frame at each instant is
+            # in, the unlabelled neighbouring frames are out
+            margin_us = clock.period_ns // 2000 - 1
+            label_window = label_window_meta(
+                run,
+                data_start_ns // 1000,
+                data_end_ns // 1000,
+                max_label_gap_us=int(1.5 * run.period_us),
+                min_labelled_s=self.min_labelled_seconds,
+                policy="longest_run",
+                labelled_frame_ids=[
+                    min(fid for fid, t, _ in box_frames if run.first_us <= t // 1000 <= run.last_us),
+                    max(fid for fid, t, _ in box_frames if run.first_us <= t // 1000 <= run.last_us),
+                ],
+                # labelled frames without any object (no cuboid observation marks them as labelled)
+                empty_label_instants_us=[
+                    t // 1000
+                    for _, t, objects in box_frames
+                    if not objects and run.first_us <= t // 1000 <= run.last_us
+                ],
+            )
+            data_start_ns, data_end_ns = (run.first_us - margin_us) * 1000, (run.last_us + margin_us) * 1000
+            self.logger.info(
+                f"Labelled run: {run.instants} frames, {run.duration_us / 1e6:.2f} s "
+                f"(clip {label_window['source_interval_us']}, {len(box_frames)} labelled frames in total)"
+            )
 
         # --- Ego poses (body -> ECEF at camera frame times) -----------------------------
         # Use the poses bracketing the data by up to one frame on each side, so the stored trajectory
@@ -218,15 +275,23 @@ class AimotiveConverter4(FileBasedDataConverter):
         T_ecef_body = np.stack([T for (_, T), k in zip(pose_items, keep) if k])
         assert len(T_ecef_body) >= 2, f"Need >= 2 ego poses around the clip, found {len(T_ecef_body)}"
 
-        seq_start_us = int(min(data_start_ns, int(pose_ts_ns[0])) // 1000)
-        seq_end_us = int(max(data_end_ns, int(pose_ts_ns[-1])) // 1000)
+        if label_window is None:
+            seq_start_us = int(min(data_start_ns, int(pose_ts_ns[0])) // 1000)
+            seq_end_us = int(max(data_end_ns, int(pose_ts_ns[-1])) // 1000)
+            pose_timestamps_us = ns_to_us(pose_ts_ns)
+        else:
+            # trimmed: the interval is the labelled run; the poses are cut to it (interpolated at its ends)
+            seq_start_us, seq_end_us = data_start_ns // 1000, data_end_ns // 1000
+            T_ecef_body, pose_timestamps_us = restrict_pose_timeline(
+                T_ecef_body, ns_to_us(pose_ts_ns), seq_start_us, seq_end_us
+            )
         sequence_timestamp_interval_us = HalfClosedInterval.from_start_end(seq_start_us, seq_end_us)
 
         # --- Re-anchor poses (first body pose = world_global anchor, ECEF) ------------------
         T_world_world_global = T_ecef_body[0].copy()
         T_rig_world = (se3_inverse(T_world_world_global) @ T_ecef_body).astype(np.float32)
         T_rig_world, pose_timestamps_us = extend_pose_timeline(
-            T_rig_world, ns_to_us(pose_ts_ns), seq_start_us, sequence_timestamp_interval_us.end
+            T_rig_world, pose_timestamps_us, seq_start_us, sequence_timestamp_interval_us.end
         )
 
         # --- Writers ---------------------------------------------------------------------
@@ -251,6 +316,8 @@ class AimotiveConverter4(FileBasedDataConverter):
         unix_offset_s = self._host_to_unix_offset_s(clip_dir)
         if unix_offset_s is not None:
             store_meta["host_to_unix_offset_s"] = unix_offset_s
+        if label_window is not None:
+            store_meta["label_window"] = label_window
 
         store_writer = SequenceComponentGroupsWriter(
             output_dir_path=self.output_dir / sequence_id,
@@ -372,13 +439,13 @@ class AimotiveConverter4(FileBasedDataConverter):
         )
         return stream
 
-    def _read_boxes(self, clip_dir: UPath) -> List[Tuple[int, List[Dict[str, Any]]]]:
-        """(Timestamp [host ns], objects) per 3D box file."""
-        frames: List[Tuple[int, List[Dict[str, Any]]]] = []
-        for _, path in sorted(list_frame_files(clip_dir / "dynamic" / "box" / "3d_body").items()):
+    def _read_boxes(self, clip_dir: UPath) -> List[Tuple[int, int, List[Dict[str, Any]]]]:
+        """(frame id, Timestamp [host ns], objects) per 3D box file, in frame id order."""
+        frames: List[Tuple[int, int, List[Dict[str, Any]]]] = []
+        for frame_id, path in sorted(list_frame_files(clip_dir / "dynamic" / "box" / "3d_body").items()):
             data = read_json(path)
             # Timestamp is stored as an int or as a string
-            frames.append((int(data["Timestamp"]), list(data.get("CapturedObjects", []))))
+            frames.append((frame_id, int(data["Timestamp"]), list(data.get("CapturedObjects", []))))
         return frames
 
     # -------------------------------------------------------------------------
@@ -410,12 +477,17 @@ class AimotiveConverter4(FileBasedDataConverter):
             },
         )
 
+        # Points inside the sequence interval only: a trimmed clip keeps the partial revolutions at its ends
+        t_us = ns_to_us(lidar_stream.timestamp_ns)
+        inside = (t_us >= sequence_timestamp_interval_us.start) & (t_us < sequence_timestamp_interval_us.stop)
+        timestamp_ns, intensity_raw = lidar_stream.timestamp_ns[inside], lidar_stream.intensity[inside]
+
         T_body_lidar = se3_inverse(T_lidar_body)
-        xyz_sensor = lidar_stream.xyz_body @ T_body_lidar[:3, :3].T + T_body_lidar[:3, 3]
+        xyz_sensor = lidar_stream.xyz_body[inside] @ T_body_lidar[:3, :3].T + T_body_lidar[:3, 3]
 
         # Cut revolutions where the beam points backwards (body -x), so the seam is behind the vehicle
         back = T_body_lidar[:3, :3] @ np.array([-1.0, 0.0, 0.0])
-        revolution = assign_revolutions(xyz_sensor, lidar_stream.timestamp_ns, float(np.arctan2(back[1], back[0])))
+        revolution = assign_revolutions(xyz_sensor, timestamp_ns, float(np.arctan2(back[1], back[0])))
 
         boundaries = np.flatnonzero(np.diff(revolution)) + 1
         starts = np.concatenate([[0], boundaries])
@@ -426,7 +498,7 @@ class AimotiveConverter4(FileBasedDataConverter):
             if end - start < MIN_POINTS_PER_REVOLUTION:
                 continue
             direction, distance_m, keep = points_to_rays(xyz_sensor[start:end], MIN_RANGE_M)
-            timestamp_us = ns_to_us(lidar_stream.timestamp_ns[start:end][keep])
+            timestamp_us = ns_to_us(timestamp_ns[start:end][keep])
             frame_ts = (int(timestamp_us.min()), int(timestamp_us.max()))
             if (last is not None and (frame_ts[0] <= last[0] or frame_ts[1] <= last[1])) or not (
                 frame_ts[0] in sequence_timestamp_interval_us and frame_ts[1] in sequence_timestamp_interval_us
@@ -434,7 +506,7 @@ class AimotiveConverter4(FileBasedDataConverter):
                 self.logger.warning(f"{LIDAR_ID}: non-monotonic / out-of-range revolution {frame_ts}, skipped")
                 continue
             last = frame_ts
-            intensity = np.clip(lidar_stream.intensity[start:end][keep].astype(np.float32) / 255.0, 0.0, 1.0)
+            intensity = np.clip(intensity_raw[start:end][keep].astype(np.float32) / 255.0, 0.0, 1.0)
             lidar_writer.store_frame(
                 direction=direction,
                 timestamp_us=timestamp_us,
@@ -618,13 +690,13 @@ class AimotiveConverter4(FileBasedDataConverter):
         self,
         store_writer: SequenceComponentGroupsWriter,
         component_groups: ComponentGroupAssignments,
-        box_frames: List[Tuple[int, List[Dict[str, Any]]]],
+        box_frames: List[Tuple[int, int, List[Dict[str, Any]]]],
         sequence_timestamp_interval_us: HalfClosedInterval,
     ) -> None:
         """Store the body-frame boxes relative to ``rig`` at the box timestamp."""
         observations: List[CuboidTrackObservation] = []
         outside = 0
-        for timestamp_ns, objects in box_frames:
+        for _, timestamp_ns, objects in box_frames:
             ts = int(timestamp_ns // 1000)
             if ts not in sequence_timestamp_interval_us:
                 outside += len(objects)
@@ -642,7 +714,9 @@ class AimotiveConverter4(FileBasedDataConverter):
                     )
                 )
         if outside:
-            self.logger.warning(f"Skipped {outside} cuboids outside the sequence time range")
+            # expected when the clip is trimmed to its labelled run (labels of other runs)
+            log = self.logger.info if self.trim_to_labels else self.logger.warning
+            log(f"Skipped {outside} cuboids outside the sequence time range")
 
         if observations:
             store_writer.register_component_writer(
@@ -695,6 +769,21 @@ class AimotiveConverter4(FileBasedDataConverter):
     "--sequence-meta/--no-sequence-meta",
     default=True,
     help="Generate sequence meta-data JSON?",
+)
+@click.option(
+    "trim_to_labels",
+    "--trim-to-labels/--no-trim-to-labels",
+    default=True,
+    show_default=True,
+    help="Convert only the longest run of consecutive labelled camera frames (shorter runs than "
+    "--min-labelled-seconds are refused), so the converted sequence is labelled throughout",
+)
+@click.option(
+    "--min-labelled-seconds",
+    type=float,
+    default=MIN_LABELLED_SECONDS,
+    show_default=True,
+    help="Minimum duration of the labelled run with --trim-to-labels",
 )
 @click.pass_context
 def aimotive_v4(ctx, sequence_ids, **kwargs):

@@ -41,10 +41,12 @@ bazel run //tools/data_converter/aimotive -- \
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--sequence-id` | all | Clip name(s) to convert (repeatable) |
-| `--sequence-list` | None | Text file with one clip name per line (`valid_scenes.txt` lists all 176) |
+| `--sequence-list` | None | Text file with one clip name per line (`valid_scenes.txt`: the 175 clips with a labelled run of at least 5 s; `excluded_scenes.txt` lists the other one with the reason) |
 | `--store-type` | itar | Output store format (itar or directory) |
 | `--profile` | separate-sensors | Component group assignment profile |
 | `--sequence-meta/--no-sequence-meta` | enabled | Generate sequence meta JSON |
+| `--trim-to-labels/--no-trim-to-labels` | enabled | Convert only the clip's longest run of consecutive labelled frames (see below) |
+| `--min-labelled-seconds` | 5.0 | Clips whose labelled run is shorter are refused (with `--trim-to-labels`) |
 
 Without `--sequence-id` / `--sequence-list`, every clip with ego poses and 3D boxes is converted. The
 output sequence id is the clip folder name. Converting a clip takes about 30 s and ~3 GB of memory.
@@ -98,6 +100,17 @@ output sequence id is the clip folder name. Converting a clip takes about 30 s a
   aiMotive classes are kept, snake_cased (e.g. `other_object`). The box `Timestamp` lies inside the
   lidar window of the same frame (17 ms after its middle, `TimestampMiddle`). 2D boxes are not
   converted.
+- **Labelled part**: the 3D labels cover a contiguous middle part of each clip (47-100 % of the camera
+  frames, median 63 %; the first ~2 s and last ~3 s are unlabelled). By default only the longest run of
+  consecutive labelled frames is converted: the sequence interval runs from just under half a frame
+  (33 ms) before its first to just under half a frame after its last box instant, so every camera and
+  radar frame of the converted clip has boxes at its time. The run is measured in box time: in some clips
+  the box `Timestamp` is one camera frame (67 ms) before its file's frame time throughout. The lidar stream
+  is cut at the interval (partial revolutions at both ends) and the poses are interpolated at its ends.
+  Clips whose run is shorter than `--min-labelled-seconds` are refused; `label_window` in the sequence
+  meta data records the run, the full clip range and the labelled frames without any object
+  (`empty_label_instants_us`, e.g. a few frames of an empty highway), and `validate_sequence` checks the
+  coverage (`label_coverage`).
 
 ## Coordinate frames
 

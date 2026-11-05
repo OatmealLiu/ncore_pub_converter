@@ -24,31 +24,51 @@ bazel run //tools/data_converter/once -- \
     --sequence-list $PWD/tools/data_converter/once/valid_scenes.txt
 ```
 
-### Convert a single sequence
+### Convert a single clip
 
 ```bash
 bazel run //tools/data_converter/once -- \
     --root-dir /path/to/once \
     --output-dir /path/to/output \
     once-v4 \
-    --sequence-id 000027
+    --sequence-id 000027_02
 ```
+
+`--sequence-id 000027` converts all clips of sequence `000027`.
 
 ## Options
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--sequence-id` | labeled | Sequence(s) to convert (repeatable) |
-| `--sequence-list` | None | Text file with one sequence id per line (`valid_scenes.txt` lists the 10 train + val sequences) |
+| `--sequence-id` | labeled | Clip(s) to convert (repeatable): a clip id such as `000076_02`, or a sequence id for all its clips |
+| `--sequence-list` | None | Text file with one clip id per line (`valid_scenes.txt` lists the clips of the 10 train + val sequences; `excluded_scenes.txt` the left-out ones with the reason) |
 | `--store-type` | itar | Output store format (itar or directory) |
 | `--profile` | separate-sensors | Component group assignment profile |
 | `--sequence-meta/--no-sequence-meta` | enabled | Generate sequence meta JSON |
 | `--frame-id-phase` | middle | Position of `frame_id` inside the 100 ms lidar sweep (`start`, `middle`, `end`) |
 | `--camera-timing` | lidar-phase | Camera exposure time: lidar-phase-locked trigger, or all cameras at `frame_id` |
+| `--split-at-holes-seconds` | 5.0 | Split sequences at recording holes at least this long into clips; 0 disables splitting |
+| `--trim-to-labels/--no-trim-to-labels` | enabled | Run each clip from its first to its last labelled frame |
+| `--min-labelled-seconds` | 10.0 | Clips whose labelled run is shorter are not converted (with `--trim-to-labels`) |
 
-Without `--sequence-id` / `--sequence-list`, every labeled (train + val) sequence present under
-`{root}/data` is converted; the test split has no 3D boxes. The output sequence id is the ONCE
-sequence id (e.g. `000027`).
+Without `--sequence-id` / `--sequence-list`, every clip of the labeled (train + val) sequences present
+under `{root}/data` is converted; the test split has no 3D boxes. The output sequence id is the clip id:
+`<sequence>_<part>` (e.g. `000027_03`) for sequences split at recording holes, else the ONCE sequence id
+(e.g. `000112`).
+
+## Clips
+
+The released 2 Hz frames have **recording holes**: steps of 1-15.5 s between consecutive frames with no
+data at all (no sweep, image, pose or label). Most are one or a few dropped frames (1-3 s); 32 holes in
+the 10 labeled sequences last 5 s or more (21 over 10 s). Labels are on every second frame throughout
+and continue on both sides of a hole, but inside a hole the trajectory would only be interpolated (over
+up to 15 s) and time-based consumers would see the scene jump. Sequences are therefore split at holes of
+at least `--split-at-holes-seconds` (5 s) into clips `<sequence>_<part:02d>` (parts numbered in time
+order). Each clip runs from its first to its last labelled frame (e.g. the last 28 s of `000076` are
+unlabelled and dropped), and clips whose labelled run is shorter than `--min-labelled-seconds` (10 s)
+are not converted. A clip thus has 2 Hz sensor data with 1 Hz labels from start to end and no hole of
+5 s or more; `label_window` in the sequence meta data records the run, the hole threshold and the full
+sequence range, and `validate_sequence` checks the coverage (`label_coverage`).
 
 ## Sensor Assumptions
 
@@ -95,8 +115,8 @@ sequence id (e.g. `000027`).
 
 ## Coordinate frames
 
-The first rig pose is stored as the static `world -> world_global` pose, so `world_global` is the
-sequence-local ONCE world frame.
+The rig pose at the start of the clip is stored as the static `world -> world_global` pose, so
+`world_global` is the sequence-local ONCE world frame.
 
 ## Testing
 
@@ -106,7 +126,8 @@ bazel test //tools/data_converter/once:pytest_converter_3_11 \
     --test_env=ONCE_DIR=/path/to/once --test_env=ONCE_SEQUENCE=000027
 ```
 
-The integration test checks, among others, that the stored rays reproduce the raw sweep with
+The integration test converts the sequence's shortest clip and checks, among others, that it runs from
+a labelled frame to a labelled frame without a hole, that the stored rays reproduce the raw sweep with
 lookup-table-coded intensity, that the per-point times follow the firing order over one revolution,
 that the camera extrinsics and distortion match the ONCE calibration, and that near boxes contain
 lidar points.

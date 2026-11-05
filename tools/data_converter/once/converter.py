@@ -20,7 +20,7 @@ from __future__ import annotations
 import logging
 
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 import click
 import numpy as np
@@ -49,13 +49,17 @@ from ncore.impl.data.v4.types import ComponentGroupAssignments
 from ncore.impl.data_converter.base import FileBasedDataConverter, FileBasedDataConverterConfig
 from tools.data_converter.cli import cli
 from tools.data_converter.converter_utils import (
-    extend_pose_timeline,
+    LabelRun,
+    label_runs,
+    label_window_meta,
     points_to_rays,
-    select_sequence_ids,
+    read_sequence_list,
+    restrict_pose_timeline,
     write_sequence_meta,
 )
 from tools.data_converter.once.utils import (
     CAMERA_MAP,
+    HOLE_MIN_US,
     IMAGE_RESOLUTION,
     INTENSITY_LUT,
     LABELED_SEQUENCES,
@@ -70,10 +74,13 @@ from tools.data_converter.once.utils import (
     intensity_from_reflectivity,
     list_sequences,
     once_box_to_rig_bbox3_array,
+    parse_part_sequence_id,
+    part_sequence_id,
     pose_to_matrix,
     read_lidar_bin,
     read_sequence_json,
     sequence_dir,
+    split_at_holes,
     sweep_offsets_us,
 )
 
@@ -83,6 +90,9 @@ MIN_RANGE_M = 0.1
 
 # Position of ``frame_id`` inside the 100 ms lidar sweep -> offset from the sweep start [us].
 FRAME_ID_SWEEP_OFFSET_US: Dict[str, int] = {"start": 0, "middle": SWEEP_DURATION_US // 2, "end": SWEEP_DURATION_US}
+
+# Parts of a sequence (between recording holes) whose labelled run is shorter are not converted
+MIN_LABELLED_SECONDS = 10.0
 
 
 # -----------------------------------------------------------------------------
@@ -105,6 +115,48 @@ class OnceConverter4Config(FileBasedDataConverterConfig):
     # Camera exposure time: "lidar-phase" = triggered as the lidar beam passes the camera's optical axis
     # (measured), "frame-id" = all cameras at ``frame_id``.
     camera_timing: Literal["lidar-phase", "frame-id"] = "lidar-phase"
+    # Sequences are split at recording holes of at least this many seconds (0: never split) into clips
+    # ``<sequence>_<part:02d>``; with trim_to_labels each clip runs from its first to its last labelled frame,
+    # and clips whose labelled run is shorter than min_labelled_seconds are not converted
+    split_at_holes_seconds: float = HOLE_MIN_US / 1e6
+    trim_to_labels: bool = True
+    min_labelled_seconds: float = MIN_LABELLED_SECONDS
+
+
+@dataclass(frozen=True)
+class OnceClip:
+    """One converted unit of a ONCE sequence: frames ``[start, stop)`` of its time-sorted frames."""
+
+    clip_id: str
+    sequence_id: str
+    part: Optional[int]  # part index when the sequence is split at recording holes
+    part_bounds: Tuple[int, int]  # frame range of the whole part (the clip's pose neighbours stay inside it)
+    start: int
+    stop: int
+    run: Optional[LabelRun]  # the labelled frames of the part (None if it has none)
+
+
+def once_clips(frames: List[Dict], sequence_id: str, hole_min_us: int, trim_to_labels: bool) -> List[OnceClip]:
+    """All clips of a sequence (frames sorted by ``frame_id``), in time order, regardless of their length.
+
+    The sequence is split at recording holes of at least ``hole_min_us`` (0: not split); a split sequence's clips are
+    named ``<sequence>_<part:02d>`` after all its parts. With ``trim_to_labels`` a clip runs from its part's first
+    to its last labelled frame (labels are on every second 2 Hz frame).
+    """
+    ts = np.array([int(f["frame_id"]) * 1000 for f in frames], dtype=np.int64)
+    labelled = np.array([bool(f.get("annos")) for f in frames], dtype=bool)
+    runs = label_runs(ts[labelled])
+    period_us = runs[0].period_us if runs else 0
+    parts = split_at_holes(ts, hole_min_us) if hole_min_us > 0 else [(0, len(frames))]
+    clips: List[OnceClip] = []
+    for k, (a, b) in enumerate(parts):
+        idx = np.flatnonzero(labelled[a:b]) + a
+        run = LabelRun(int(ts[idx[0]]), int(ts[idx[-1]]), len(idx), period_us) if len(idx) else None
+        start, stop = (int(idx[0]), int(idx[-1]) + 1) if trim_to_labels and len(idx) else (a, b)
+        split = len(parts) > 1
+        clip_id = part_sequence_id(sequence_id, k) if split else sequence_id
+        clips.append(OnceClip(clip_id, sequence_id, k if split else None, (a, b), start, stop, run))
+    return clips
 
 
 # -----------------------------------------------------------------------------
@@ -133,6 +185,11 @@ class OnceConverter4(FileBasedDataConverter):
     - Cuboids (train / val, 1 Hz): ``[cx, cy, cz, l, w, h, yaw]`` in the lidar frame; stored in the rig
       frame at the time the beam passed the object's centre (the boxes were annotated on the raw sweep).
       ONCE has no track ids, so every observation gets a unique ``<frame_id>_<index>`` id.
+    - Clips: the released frames have recording holes of up to ~15 s (no data at all). Sequences are split at
+      holes of at least ``split_at_holes_seconds`` into clips ``<sequence>_<part:02d>`` (unsplit sequences keep
+      their id); by default (``trim_to_labels``) each clip runs from its first to its last labelled frame, and
+      clips whose labelled run is shorter than ``min_labelled_seconds`` are not converted. ``label_window`` in
+      the sequence meta data records the run, the hole threshold and the full sequence range.
     """
 
     def __init__(self, config: OnceConverter4Config) -> None:
@@ -143,28 +200,106 @@ class OnceConverter4(FileBasedDataConverter):
         self.store_sequence_meta = config.store_sequence_meta
         self.frame_id_phase = config.frame_id_phase
         self.camera_timing = config.camera_timing
+        self.hole_min_us = int(round(config.split_at_holes_seconds * 1e6))
+        self.trim_to_labels = config.trim_to_labels
+        self.min_labelled_seconds = config.min_labelled_seconds
 
         self.logger = logging.getLogger(__name__)
 
     @staticmethod
     def get_sequence_ids(config: OnceConverter4Config) -> List[str]:
-        """Labeled (train + val) sequences by default, optionally sub-selected by id / list."""
-        available = list_sequences(UPath(config.root_dir))
-        if not config.sequence_ids and not config.sequence_list:
-            return [s for s in available if s in LABELED_SEQUENCES]
-        return select_sequence_ids(available, config.sequence_ids, config.sequence_list, logging.getLogger(__name__))
+        """Clip ids (see ``once_clips``) of the labeled (train + val) sequences by default.
+
+        Without a selection, clips whose labelled run is shorter than ``min_labelled_seconds`` are left out. A
+        selection (``sequence_ids`` / ``sequence_list``) may name clip ids, or sequence ids for all their clips that
+        are long enough.
+        """
+        logger = logging.getLogger(__name__)
+        root = UPath(config.root_dir)
+        available = set(list_sequences(root))
+        requested: Optional[List[str]] = None
+        if config.sequence_ids:
+            requested = list(config.sequence_ids)
+        elif config.sequence_list:
+            requested = read_sequence_list(config.sequence_list)
+        hole_min_us = int(round(config.split_at_holes_seconds * 1e6))
+
+        clips_of: Dict[str, List[OnceClip]] = {}
+
+        def clips(sequence_id: str) -> List[OnceClip]:
+            if sequence_id not in clips_of:
+                frames = sorted(read_sequence_json(root, sequence_id)["frames"], key=lambda f: int(f["frame_id"]))
+                clips_of[sequence_id] = once_clips(frames, sequence_id, hole_min_us, config.trim_to_labels)
+            return clips_of[sequence_id]
+
+        def long_enough(clip: OnceClip) -> bool:
+            return not config.trim_to_labels or (clip.run is not None and clip.run.reaches(config.min_labelled_seconds))
+
+        selected: List[str] = []
+        for clip_id in requested if requested is not None else sorted(available & set(LABELED_SEQUENCES)):
+            sequence_id, _ = parse_part_sequence_id(clip_id)
+            if sequence_id not in available:
+                raise ValueError(f"ONCE sequence {sequence_id} (requested {clip_id}) not found under {root}/data")
+            ids = [c.clip_id for c in clips(sequence_id)]
+            if requested is not None and clip_id in ids:
+                selected.append(clip_id)
+            elif clip_id == sequence_id:
+                kept = [c.clip_id for c in clips(sequence_id) if long_enough(c)]
+                if len(kept) < len(ids):
+                    logger.info(
+                        f"{sequence_id}: {len(ids) - len(kept)} of {len(ids)} clips have too short labelled runs"
+                    )
+                selected.extend(kept)
+            else:
+                raise ValueError(f"{clip_id}: no such clip of ONCE sequence {sequence_id} (clips: {ids})")
+        logger.info(f"Selected {len(selected)} clips of {len(clips_of)} sequences")
+        return selected
 
     @staticmethod
     def from_config(config: OnceConverter4Config) -> OnceConverter4:
         return OnceConverter4(config)
 
     def convert_sequence(self, sequence_id: str) -> None:
-        """Convert a single ONCE sequence to NCore V4 format."""
-        seq_dir = sequence_dir(self.root_dir, sequence_id)
-        self.logger.info(f"Converting ONCE sequence {sequence_id} ({SPLIT_OF_SEQUENCE.get(sequence_id, 'unknown')})")
+        """Convert a single ONCE clip (a sequence, or a part of one split at recording holes) to NCore V4 format."""
+        once_sequence, _ = parse_part_sequence_id(sequence_id)
+        seq_dir = sequence_dir(self.root_dir, once_sequence)
+        split_name = SPLIT_OF_SEQUENCE.get(once_sequence, "unknown")
+        self.logger.info(f"Converting ONCE clip {sequence_id} ({split_name})")
 
-        seq_json = read_sequence_json(self.root_dir, sequence_id)
-        frames = sorted(seq_json["frames"], key=lambda f: int(f["frame_id"]))
+        seq_json = read_sequence_json(self.root_dir, once_sequence)
+        all_frames = sorted(seq_json["frames"], key=lambda f: int(f["frame_id"]))
+        clips = {c.clip_id: c for c in once_clips(all_frames, once_sequence, self.hole_min_us, self.trim_to_labels)}
+        if sequence_id not in clips:
+            raise ValueError(f"{sequence_id}: no such clip of ONCE sequence {once_sequence} (clips: {sorted(clips)})")
+        clip = clips[sequence_id]
+        label_window: Optional[Dict[str, Any]] = None
+        if self.trim_to_labels:
+            if clip.run is None or not clip.run.reaches(self.min_labelled_seconds):
+                labelled_s = clip.run.duration_us / 1e6 if clip.run is not None else 0.0
+                raise ValueError(
+                    f"{sequence_id}: labelled run is {labelled_s:.2f} s, shorter than {self.min_labelled_seconds} s; "
+                    "clip not converted"
+                )
+            labelled_ts = [int(f["frame_id"]) * 1000 for f in all_frames[clip.start : clip.stop] if f.get("annos")]
+            label_window = label_window_meta(
+                clip.run,
+                int(all_frames[0]["frame_id"]) * 1000,
+                int(all_frames[-1]["frame_id"]) * 1000,
+                # labels on every second frame; small holes (one / a few dropped frames) stay inside a clip
+                max_label_gap_us=self.hole_min_us + clip.run.period_us
+                if self.hole_min_us > 0
+                else int(np.max(np.diff(labelled_ts), initial=0)),
+                min_labelled_s=self.min_labelled_seconds,
+                policy="split_at_holes",
+                hole_min_us=self.hole_min_us,
+                part=clip.part,
+                **({"max_data_gap_us": self.hole_min_us} if self.hole_min_us > 0 else {}),
+            )
+        frames = all_frames[clip.start : clip.stop]
+        self.logger.info(
+            f"Frames {clip.start}..{clip.stop - 1} of {len(all_frames)} "
+            f"({clip.run.instants if clip.run is not None else 0} labelled)"
+        )
         frame_ids = [str(f["frame_id"]) for f in frames]
         frame_ts_us = np.array([int(f) * 1000 for f in frame_ids], dtype=np.uint64)
         assert len(frames) >= 2 and np.all(np.diff(frame_ts_us.astype(np.int64)) > 0), "Need >= 2 increasing frames"
@@ -193,14 +328,19 @@ class OnceConverter4(FileBasedDataConverter):
             seq_end_us = max(seq_end_us, int(sweep_start_us[-1]) + offset)
         sequence_timestamp_interval_us = HalfClosedInterval.from_start_end(seq_start_us, seq_end_us)
 
-        # --- Poses (rig -> sequence world, re-anchored to the first frame) ------------------
-        T_world_lidar = np.stack([pose_to_matrix(f["pose"]) for f in frames])
-        T_world_rig_once = T_world_lidar @ se3_inverse(T_LIDAR_RIG)
+        # --- Poses (rig -> sequence world, cut to the interval, re-anchored to its start) ---------
+        # the frames next to the clip (inside its part, never across a hole) bracket the interval ends
+        lo, hi = max(clip.part_bounds[0], clip.start - 1), min(clip.part_bounds[1], clip.stop + 1)
+        pose_frames = all_frames[lo:hi]
+        T_world_lidar = np.stack([pose_to_matrix(f["pose"]) for f in pose_frames]).astype(np.float64)
+        T_world_rig_once, pose_timestamps_us = restrict_pose_timeline(
+            T_world_lidar @ se3_inverse(T_LIDAR_RIG),
+            np.array([int(f["frame_id"]) * 1000 for f in pose_frames], dtype=np.uint64),
+            seq_start_us,
+            sequence_timestamp_interval_us.end,
+        )
         T_world_world_global = T_world_rig_once[0].copy()
         T_rig_world = (se3_inverse(T_world_world_global) @ T_world_rig_once).astype(np.float32)
-        T_rig_world, pose_timestamps_us = extend_pose_timeline(
-            T_rig_world, frame_ts_us, seq_start_us, sequence_timestamp_interval_us.end
-        )
 
         # --- Writers ---------------------------------------------------------------------
         component_groups = ComponentGroupAssignments.create(
@@ -221,8 +361,11 @@ class OnceConverter4(FileBasedDataConverter):
             zarr_format=self.zarr_format,
             generic_meta_data={
                 "source_dataset": "once",
-                "once_sequence": sequence_id,
-                "once_split": SPLIT_OF_SEQUENCE.get(sequence_id, "unknown"),
+                "once_sequence": once_sequence,
+                "once_split": split_name,
+                "once_frame_ids": [frame_ids[0], frame_ids[-1]],
+                **({"once_part": clip.part} if clip.part is not None else {}),
+                **({"label_window": label_window} if label_window is not None else {}),
                 "once_meta_info": seq_json.get("meta_info", {}),
                 "world_global": "once:sequence_world",
                 "frame_id_sweep_phase": self.frame_id_phase,
@@ -496,7 +639,8 @@ class OnceConverter4(FileBasedDataConverter):
     "--sequence-id",
     multiple=True,
     type=str,
-    help="ONCE sequence id(s) to convert, e.g. 000027 (multiple value option; all labeled if not specified)",
+    help="ONCE clip id(s) to convert, e.g. 000076_02 (a part of a sequence split at recording holes) or 000112 "
+    "(an unsplit sequence, or all clips of a split one); multiple value option; all labeled if not specified",
 )
 @click.option(
     "--sequence-list",
@@ -540,6 +684,29 @@ class OnceConverter4(FileBasedDataConverter):
     default="lidar-phase",
     show_default=True,
     help="Camera exposure time: triggered as the lidar beam passes the optical axis, or at frame_id",
+)
+@click.option(
+    "--split-at-holes-seconds",
+    type=float,
+    default=HOLE_MIN_US / 1e6,
+    show_default=True,
+    help="Split sequences at recording holes (frames without data in between) of at least this long into clips "
+    "<sequence>_<part>; 0 disables splitting",
+)
+@click.option(
+    "trim_to_labels",
+    "--trim-to-labels/--no-trim-to-labels",
+    default=True,
+    show_default=True,
+    help="Run each clip from its first to its last labelled frame (clips with shorter labelled runs than "
+    "--min-labelled-seconds are not converted)",
+)
+@click.option(
+    "--min-labelled-seconds",
+    type=float,
+    default=MIN_LABELLED_SECONDS,
+    show_default=True,
+    help="Minimum duration of a clip's labelled run with --trim-to-labels",
 )
 @click.pass_context
 def once_v4(ctx, sequence_ids, **kwargs):

@@ -42,7 +42,7 @@ import numpy as np
 
 from upath import UPath
 
-from ncore.impl.common.transformations import is_within_3d_bboxes, transform_bbox
+from ncore.impl.common.transformations import HalfClosedInterval, is_within_3d_bboxes, transform_bbox
 from ncore.impl.data.types import CuboidTrackObservation, RowOffsetStructuredSpinningLidarModelParameters
 from ncore.impl.data.v4.compat import SequenceLoaderV4
 from ncore.impl.data.v4.components import CuboidsComponent, SequenceComponentGroupsReader
@@ -181,6 +181,7 @@ class SequenceValidator:
         if observations:
             self.observations = observations
             self.T_world_box = self._run_check("cuboid_world_poses", lambda: self._cuboids_in_world(observations))
+            self._run_check("label_coverage", lambda: self._check_label_coverage(observations))
             self._run_check("cuboid_track_ids", lambda: self._check_track_ids(observations))
             self._run_check("cuboid_dimensions", lambda: self._check_cuboid_dimensions(observations))
             if self.T_world_box is not None:
@@ -426,6 +427,67 @@ class SequenceValidator:
             msg += "; " + "; ".join(f"{k} x{v}" for k, v in problems.items())
         self.report.add("cuboids", status, msg, observations=len(observations), tracks=tracks, classes=dict(classes))
         return observations
+
+    def _check_label_coverage(self, observations: List[CuboidTrackObservation]) -> None:
+        lidar_frame_ends = {
+            lidar_id: self.loader.get_lidar_sensor(lidar_id).frames_timestamps_us[:, 1].astype(np.int64)
+            for lidar_id in self.loader.lidar_ids
+        }
+        self._judge_label_coverage(
+            observations, self.interval, self.loader.generic_meta_data.get("label_window"), lidar_frame_ends
+        )
+
+    def _judge_label_coverage(
+        self,
+        observations: List[CuboidTrackObservation],
+        interval: HalfClosedInterval,
+        window: Optional[Dict],
+        lidar_frame_ends: Dict[str, np.ndarray],
+    ) -> None:
+        """Annotation instants span the whole sequence when it was trimmed to its labelled run (``label_window``).
+
+        Box timestamps less than half an annotation period apart (per-box beam times of one sweep) form one
+        instant; instants labelled without any object come from ``empty_label_instants_us``. A trimmed sequence FAILs with more than one annotation period unlabelled at its start or end, a gap
+        between instants above ``max_label_gap_us``, or (with ``max_data_gap_us``) a lidar frame gap at least that
+        long. Untrimmed sequences only report their coverage.
+        """
+        ts = np.unique(np.array([o.timestamp_us for o in observations], dtype=np.int64))
+        # annotation instants without any object (a labelled empty frame) are listed by the converter
+        empty = np.asarray((window or {}).get("empty_label_instants_us", []), dtype=np.int64)
+        ts = np.union1d(ts, empty)
+        if window:
+            period = int(window["label_period_us"])
+        else:
+            period = int(np.median(np.diff(ts))) if len(ts) > 1 else 0
+        instants = ts[np.concatenate([[True], np.diff(ts) > period // 2])] if period > 0 else ts
+        lead, trail = int(instants[0]) - interval.start, interval.end - int(instants[-1])
+        max_gap = int(np.diff(instants).max()) if len(instants) > 1 else 0
+        msg = (
+            f"{len(instants)} annotation instants every {period / 1e3:.0f} ms"
+            + (f" ({len(empty)} labelled without objects)" if len(empty) else "")
+            + "; unlabelled at the start "
+            f"{lead / 1e6:.2f} s, at the end {trail / 1e6:.2f} s; largest gap {max_gap / 1e6:.2f} s"
+        )
+        metrics = dict(instants=len(instants), lead_s=lead / 1e6, trail_s=trail / 1e6, max_gap_s=max_gap / 1e6)
+        if not window:
+            self.report.add("label_coverage", PASS, msg + " (not trimmed to its labels)", **metrics)
+            return
+        problems = []
+        if lead > period:
+            problems.append("unlabelled start longer than an annotation period")
+        if trail > period:
+            problems.append("unlabelled end longer than an annotation period")
+        if max_gap > int(window["max_label_gap_us"]):
+            problems.append(f"gap above the allowed {int(window['max_label_gap_us']) / 1e6:.2f} s")
+        if "max_data_gap_us" in window:
+            for lidar_id, ends in lidar_frame_ends.items():
+                data_gap = int(np.diff(ends).max()) if len(ends) > 1 else 0
+                if data_gap >= int(window["max_data_gap_us"]):
+                    problems.append(f"{lidar_id} frames {data_gap / 1e6:.2f} s apart (recording hole)")
+        status = FAIL if problems else PASS
+        if problems:
+            msg += "; " + "; ".join(problems)
+        self.report.add("label_coverage", status, f"{msg} (trimmed: {window.get('policy')})", **metrics)
 
     def _cuboids_in_world(self, observations: List[CuboidTrackObservation]) -> np.ndarray:
         """World-frame box poses [N, 4, 4] of all observations (pose evaluation batched per reference frame)"""

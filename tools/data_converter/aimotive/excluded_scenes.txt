@@ -1,0 +1,4 @@
+# aiMotive clips left out of the conversion (not in valid_scenes.txt), with the measurement that excluded them:
+# - labelled_run_s: the longest run of consecutive labelled camera frames is shorter than 5 s; the converter keeps
+#   only that run (MIN_LABELLED_SECONDS in converter.py; it refuses these clips).
+20210401-081346-00.01.00-00.01.15@Jarvis labelled_run_s=4.87
