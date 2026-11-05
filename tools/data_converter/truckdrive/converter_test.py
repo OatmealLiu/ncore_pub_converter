@@ -16,15 +16,19 @@
 """Integration tests for the TruckDrive data converter (V4 format).
 
 Requires the TRUCKDRIVE_DIR environment variable pointing to a folder of TruckDrive scene folders
-(``scene_<batch>_<n>/*.zip``). Set TRUCKDRIVE_SCENE to choose the scene (default: the first complete one).
-Radar checks run only for scenes with ``radar.zip``.
+(``scene_<batch>_<n>/*.zip``). Set TRUCKDRIVE_SCENE to choose the scene (default: the first complete one); a selected
+scene with Ouster sweeps such as ``scene_28_1`` (10 Hz labels) or ``scene_44_6`` (5 Hz) also runs the production
+configuration (``TestTruckDriveProduction``: the 21 sensors, both ego labels). For ``TestTruckDriveSkip`` set
+TRUCKDRIVE_SKIP_SCENE to a scene with a camera without frames (e.g. ``scene_35_33``) and TRUCKDRIVE_EGO_SKIP_SCENE to one
+without trailer labels (e.g. ``scene_35_6``). Radar checks run only for scenes with ``radar.zip``.
 """
 
+import json
 import os
 import tempfile
 import unittest
 
-from typing import Any, Dict, cast
+from typing import Any, Dict, List, Optional, cast
 
 import numpy as np
 
@@ -32,16 +36,26 @@ from upath import UPath
 
 from ncore.impl.common.transformations import PoseInterpolator, is_within_3d_bboxes, transform_bbox
 from ncore.impl.data.types import IdealPinholeCameraModelParameters, ShutterType
+from ncore.impl.data.v4.compat import SequenceLoaderV4
 from ncore.impl.data.v4.components import (
     CameraSensorComponent,
     CuboidsComponent,
     IntrinsicsComponent,
     LidarSensorComponent,
+    MasksComponent,
     PosesComponent,
     RadarSensorComponent,
     SequenceComponentGroupsReader,
 )
-from tools.data_converter.truckdrive.converter import TruckDriveConverter4, TruckDriveConverter4Config
+from tools.data_converter.converter_test_utils import (
+    pose_invariance_problems,
+    rig_origin_metadata_problems,
+    sequence_generic_meta,
+    sequence_meta_path,
+)
+from tools.data_converter.converter_utils import read_rig_origin_config
+from tools.data_converter.truckdrive.checks import check_clip
+from tools.data_converter.truckdrive.converter import RIG_ORIGIN_JSON, TruckDriveConverter4, TruckDriveConverter4Config
 from tools.data_converter.truckdrive.utils import (
     AEVA_COL,
     AEVA_DIR,
@@ -49,22 +63,77 @@ from tools.data_converter.truckdrive.utils import (
     AEVA_REFERENCE_FRAME,
     BBOX_DIR,
     CAMERA_READOUT_US,
+    DONE_DIR,
+    EGO_CLASSES,
+    MASK_EXPECTED_SHARE,
+    MASK_NAME_INVALID,
     POSE_MAX_RESIDUAL_M,
     RADAR_COL,
     RADAR_DIR,
     RADAR_N_COLUMNS,
     RADAR_SENSOR_FRAMES,
     RIG_FRAME,
+    SENSOR_SETS,
     SceneArchive,
     TFTree,
     box_time_lag_us,
+    camera_kind,
     list_scenes,
     ncore_sensor_id,
     ns_to_us,
     parse_trajectory,
     read_points,
+    rig_origin_for_scene,
     trim_trajectory,
 )
+from tools.data_converter.validate_sequence import ROAD_Z_WARN_M, measure_road_height
+
+
+def _convert(truckdrive_dir: str, output_dir: str, scene: str, **overrides: Any) -> str:
+    """Convert one scene; returns its sequence meta path (which need not exist for a skipped scene)"""
+    kwargs: Dict[str, Any] = dict(
+        root_dir=truckdrive_dir,
+        output_dir=output_dir,
+        no_cameras=False,
+        camera_ids=None,
+        no_lidars=False,
+        lidar_ids=None,
+        no_radars=False,
+        radar_ids=None,
+        verbose=False,
+        debug=False,
+        debug_port=5678,
+        sequence_ids=(scene,),
+        zarr_format=2,
+    )
+    kwargs.update(overrides)
+    config = TruckDriveConverter4Config(**kwargs)
+    TruckDriveConverter4.convert(config)
+    return sequence_meta_path(output_dir, scene)
+
+
+def _expected_rig_origin_offset(tf: TFTree, scene: str) -> List[float]:
+    """The per-scene offset the converter must record: base_link in velodyne minus the axle height"""
+    config, sha256 = read_rig_origin_config(RIG_ORIGIN_JSON)
+    return [float(v) for v in rig_origin_for_scene(tf, int(scene.split("_")[1]), config, sha256).offset_m]
+
+
+def _assert_rig_on_road(test: unittest.TestCase, meta_path: str) -> None:
+    """TD-R7 b: the road plane passes within ROAD_Z_WARN_M (0.15 m) of the rig origin (a banked road may still tilt
+    against rig z, which the validator reports as a WARN)"""
+    loader = SequenceLoaderV4(SequenceComponentGroupsReader([UPath(meta_path)]))
+    rh = measure_road_height(loader)
+    test.assertIsNotNone(rh.road_z_m, "no road plane")
+    test.assertLessEqual(
+        abs(float(cast(float, rh.road_z_m))),
+        ROAD_Z_WARN_M,
+        f"road z {rh.road_z_m}, pitch {rh.pitch_deg}, roll {rh.roll_deg}, {rh.frames_with_plane} frames",
+    )
+
+
+def _T_rig_source(meta_path: str) -> np.ndarray:
+    rig_origin = cast(Dict[str, Any], sequence_generic_meta(meta_path)["rig_origin"])
+    return np.asarray(rig_origin["T_rig_source"], dtype=np.float64).reshape(4, 4)
 
 
 class TestTruckDriveConverter(unittest.TestCase):
@@ -82,26 +151,11 @@ class TestTruckDriveConverter(unittest.TestCase):
         cls.tf = TFTree(cls.archive.read_json("calibrations", "calib_tf_tree_full.json"))
 
         cls._tempdir = tempfile.TemporaryDirectory(prefix="truckdrive_test_")
-        config = TruckDriveConverter4Config(
-            root_dir=cls.truckdrive_dir,
-            output_dir=cls._tempdir.name,
-            no_cameras=False,
-            camera_ids=None,
-            no_lidars=False,
-            lidar_ids=None,
-            no_radars=False,
-            radar_ids=None,
-            verbose=False,
-            debug=False,
-            debug_port=5678,
-            sequence_ids=(cls.scene,),
-            zarr_format=2,
-            trim_to_labels=False,  # the whole scene, to compare against the full trajectory and all source data
-        )
-        TruckDriveConverter4.convert(config)
-
-        meta = UPath(cls._tempdir.name) / cls.scene / f"{cls.scene}.json"
-        cls.reader = SequenceComponentGroupsReader([meta])
+        # the whole scene with every sensor (--sensor-set all), to compare against the full trajectory and source data
+        cls.meta = _convert(cls.truckdrive_dir, cls._tempdir.name, cls.scene, trim_to_labels=False)
+        cls.source_meta: Optional[str] = None
+        cls.T_rig_source = _T_rig_source(cls.meta)
+        cls.reader = SequenceComponentGroupsReader([UPath(cls.meta)])
         cls.poses = list(cls.reader.open_component_readers(PosesComponent.Reader).values())[0]
         cls.static = dict(cls.poses.get_static_poses())
         cls.T_rig_world, cls.pose_ts = cls.poses.get_dynamic_pose("rig", "world")
@@ -131,9 +185,11 @@ class TestTruckDriveConverter(unittest.TestCase):
     # --- Poses ----------------------------------------------------------------
 
     def test_rig_trajectory_matches_gt_trajectory(self):
-        """rig (velodyne) poses reproduce gt_trajectory (aeva forward center) @ T_aeva_velodyne, except for the end
-        poses trimmed for being off the smooth trajectory."""
-        T_expected = self.T_world_aeva[self.traj_kept] @ self.tf.transform(RIG_FRAME, AEVA_REFERENCE_FRAME)
+        """rig poses reproduce gt_trajectory (aeva forward center) @ T_aeva_velodyne @ T_rig_source (the velodyne frame
+        moved to the road below base_link), except for the end poses trimmed for being off the smooth trajectory."""
+        T_expected = (
+            self.T_world_aeva[self.traj_kept] @ self.tf.transform(RIG_FRAME, AEVA_REFERENCE_FRAME) @ self.T_rig_source
+        )
         T = self._rig_to_scene_world(self.traj_ts_us[self.traj_kept])
         np.testing.assert_allclose(T[:, :3, 3], T_expected[:, :3, 3], atol=5e-3)
         np.testing.assert_allclose(T[:, :3, :3], T_expected[:, :3, :3], atol=1e-4)
@@ -159,6 +215,46 @@ class TestTruckDriveConverter(unittest.TestCase):
             windows = np.diff(reader.frames_timestamps_us.astype(np.int64), axis=1)
             np.testing.assert_array_equal(windows, CAMERA_READOUT_US)
             self.assertIn((camera_id, "rig"), self.static)
+
+    def test_invalid_masks(self):
+        """Each camera has the ``invalid`` mask: mode L, 0 / 255, camera resolution, share in its lens band."""
+        self._require("camera")
+        masks = list(self.reader.open_component_readers(MasksComponent.Reader).values())[0]
+        intrinsics = list(self.reader.open_component_readers(IntrinsicsComponent.Reader).values())[0]
+        for camera_id in self.reader.open_component_readers(CameraSensorComponent.Reader):
+            self.assertIn(MASK_NAME_INVALID, masks.get_camera_mask_names(camera_id), camera_id)
+            image = masks.get_camera_mask_image(camera_id, MASK_NAME_INVALID)
+            self.assertEqual(image.mode, "L")
+            resolution = intrinsics.get_camera_model_parameters(camera_id).resolution
+            self.assertEqual(tuple(image.size), tuple(int(v) for v in resolution))
+            values = np.asarray(image)
+            self.assertTrue(set(np.unique(values).tolist()) <= {0, 255})
+            lo, hi = MASK_EXPECTED_SHARE[camera_kind(camera_id)]
+            share = float((values == 255).mean())
+            self.assertTrue(lo <= share <= hi, f"{camera_id}: invalid share {share:.4f} outside [{lo}, {hi}]")
+
+    # --- Rig origin (COM) -----------------------------------------------------
+
+    def test_rig_origin_on_road(self):
+        _assert_rig_on_road(self, self.meta)
+
+    def test_rig_origin_metadata(self):
+        expected = _expected_rig_origin_offset(self.tf, self.scene)
+        self.assertEqual(rig_origin_metadata_problems(self.meta, expected), [])
+        rig_origin = cast(Dict[str, Any], sequence_generic_meta(self.meta)["rig_origin"])
+        self.assertEqual(rig_origin["extra"]["tf_frame"], "base_link")
+
+    def test_pose_invariance_to_rig_origin(self):
+        cls = type(self)
+        if cls.source_meta is None:
+            cls.source_meta = _convert(
+                str(self.truckdrive_dir),
+                f"{self._tempdir.name}/source",
+                self.scene,
+                trim_to_labels=False,
+                rig_origin="source",
+            )
+        self.assertEqual(pose_invariance_problems(cls.source_meta, self.meta), [])
 
     # --- Lidars ---------------------------------------------------------------
 
@@ -278,7 +374,7 @@ class TestTruckDriveConverter(unittest.TestCase):
         if self.archive.zip("lidar") is None:
             return
         members = {int(ns_to_us(t)): m for t, _, m in self.archive.members("lidar", f"{AEVA_DIR}/", ".bin")}
-        T_rig_aeva = self.tf.transform(AEVA_REFERENCE_FRAME, RIG_FRAME)
+        T_rig_aeva = self.static[(AEVA_REFERENCE_FRAME, "rig")].astype(np.float64)  # stored extrinsic
         by_ts: Dict[int, list] = {}
         for o in observations:
             by_ts.setdefault(o.timestamp_us, []).append(o)
@@ -328,7 +424,7 @@ class TestTruckDriveConverter(unittest.TestCase):
         intensity = reader.get_frame_ray_bundle_return_data(ts, "intensity", 0)
         self.assertTrue(np.all((intensity >= 0) & (intensity <= 1)))
         self.assertIn("aeva_time_offset_us", reader.get_frame_generic_data_names(ts))
-        self.assertEqual(reader.generic_meta_data["per_point_time"], "unknown")
+        self.assertTrue(str(reader.generic_meta_data["per_point_time"]).startswith("snapshot"))
         self.assertEqual(AEVA_COL["sensor_id"], 7)
 
 
@@ -384,6 +480,121 @@ class TestTruckDriveTrimmedToLabels(unittest.TestCase):
         poses = list(self.reader.open_component_readers(PosesComponent.Reader).values())[0]
         _, pose_ts = poses.get_dynamic_pose("rig", "world")
         self.assertEqual((int(pose_ts[0]), int(pose_ts[-1])), (interval.start, interval.end))
+
+
+class TestTruckDriveProduction(unittest.TestCase):
+    """The 2.0 arguments (convert_args_ncorev2.txt) on a selected scene (ego_labelled_scenes.txt, e.g. scene_28_1):
+    exactly the 21 sensors, each covering the clip, both ego tracks, the rig on the road, the Aeva timing and the box
+    time."""
+
+    @classmethod
+    def setUpClass(cls):
+        truckdrive_dir = os.environ.get("TRUCKDRIVE_DIR")
+        if truckdrive_dir is None:
+            raise unittest.SkipTest("TRUCKDRIVE_DIR not set -- skipping TruckDrive integration tests")
+        cls.scene = os.environ.get("TRUCKDRIVE_SCENE") or list_scenes(UPath(truckdrive_dir))[0]
+        archive = SceneArchive(UPath(truckdrive_dir) / cls.scene)
+        try:
+            ouster = archive.subfolders("lidar", "ouster/")
+        finally:
+            archive.close()
+        if len(ouster) < 3:
+            raise unittest.SkipTest(f"{cls.scene} has {len(ouster)} Ouster folders, not 3 (a dropped batch)")
+        cls._tempdir = tempfile.TemporaryDirectory(prefix="truckdrive_production_test_")
+        cls.meta = _convert(
+            truckdrive_dir,
+            cls._tempdir.name,
+            cls.scene,
+            sensor_set="cams11_aeva7_ouster3",
+            min_sensor_coverage=0.95,
+            min_ego_label_share=0.95,
+            keep_ego_vehicle=True,
+        )
+        cls.reader = SequenceComponentGroupsReader([UPath(cls.meta)])
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tempdir.cleanup()
+
+    def test_exactly_the_21_sensors(self):
+        cameras = set(self.reader.open_component_readers(CameraSensorComponent.Reader))
+        lidars = set(self.reader.open_component_readers(LidarSensorComponent.Reader))
+        radars = set(self.reader.open_component_readers(RadarSensorComponent.Reader))
+        self.assertEqual(cameras | lidars, set(SENSOR_SETS["cams11_aeva7_ouster3"] or ()))
+        self.assertEqual(radars, set())
+
+    def test_coverage(self):
+        for readers in (
+            self.reader.open_component_readers(CameraSensorComponent.Reader),
+            self.reader.open_component_readers(LidarSensorComponent.Reader),
+        ):
+            for sensor_id, reader in readers.items():
+                coverage = cast(Dict[str, Any], reader.generic_meta_data["coverage"])
+                self.assertGreaterEqual(float(coverage["value"]), 0.95, sensor_id)
+        marker = json.loads((UPath(self._tempdir.name) / DONE_DIR / f"{self.scene}.json").read_text())
+        self.assertEqual(marker["produced"], [self.scene])
+
+    def test_ego_tracks(self):
+        observations = list(
+            list(self.reader.open_component_readers(CuboidsComponent.Reader).values())[0].get_observations()
+        )
+        instants = {o.timestamp_us for o in observations}
+        self.assertTrue(all(o.class_id == o.track_id for o in observations if o.class_id in EGO_CLASSES))
+        for ego in ("ego_cab", "ego_trailer"):  # M4: both labelled at >= 95 % of the instants
+            boxes = [o for o in observations if o.track_id == ego]
+            self.assertEqual(len(boxes), len({o.timestamp_us for o in boxes}), ego)  # one box per instant
+            self.assertGreaterEqual(len(boxes), 0.95 * len(instants), ego)
+        meta = sequence_generic_meta(self.meta)
+        self.assertEqual(sorted(cast(List[str], meta["ego_track_classes"])), sorted(EGO_CLASSES))
+        ego_tracks = cast(Dict[str, Any], meta["ego_tracks"])
+        for ego in ("ego_cab", "ego_trailer"):
+            self.assertGreaterEqual(float(ego_tracks[ego]["instants_covered"]), 0.95, ego)
+
+    def test_rig_origin_on_road(self):
+        """TD-R7 b with the fused Aeva + Ouster road fit: |z| <= 0.15 m"""
+        _assert_rig_on_road(self, self.meta)
+
+    def test_timing(self):
+        """Sign plates: the box time is right (|eps| <= 10 ms) and the Aeva cloud is a snapshot (|slope| <= 3 m/s)"""
+        result = check_clip(self.meta)
+        if result["eps_ms_median"] is None:
+            self.skipTest(f"{result['n_signs']} usable sign observations")
+        self.assertLessEqual(abs(float(result["eps_ms_median"])), 10.0, result)
+        if result["slope_m_s_median"] is not None:
+            self.assertLessEqual(abs(float(result["slope_m_s_median"])), 3.0, result)
+
+
+class TestTruckDriveSkip(unittest.TestCase):
+    """Skipped scenes: a done marker with the reason, no output. TRUCKDRIVE_SKIP_SCENE (e.g. scene_35_33) has a camera
+    without frames (sensor_coverage); TRUCKDRIVE_EGO_SKIP_SCENE (e.g. scene_35_6) has cab but no trailer labels
+    (ego_labels_incomplete)."""
+
+    def _skip(self, env: str, reason: str) -> Dict[str, Any]:
+        truckdrive_dir, scene = os.environ.get("TRUCKDRIVE_DIR"), os.environ.get(env)
+        if truckdrive_dir is None or scene is None:
+            self.skipTest(f"TRUCKDRIVE_DIR / {env} not set")
+        with tempfile.TemporaryDirectory(prefix="truckdrive_skip_test_") as out:
+            meta = _convert(
+                truckdrive_dir, out, scene, sensor_set="cams11_aeva7_ouster3", keep_ego_vehicle=True
+            )  # fmt: skip
+            self.assertFalse(UPath(meta).exists())
+            self.assertFalse((UPath(out) / scene).exists())
+            marker = json.loads((UPath(out) / DONE_DIR / f"{scene}.json").read_text())
+            self.assertEqual(marker["produced"], [])
+            skipped = cast(Dict[str, Any], marker["skipped"])
+            self.assertEqual(skipped["reason"], reason)
+            self.assertIn(scene, (UPath(out) / "skipped_scenes.tsv").read_text())
+            return skipped
+
+    def test_camera_without_frames(self):
+        skipped = self._skip("TRUCKDRIVE_SKIP_SCENE", "sensor_coverage")
+        zero = [k for k, c in skipped["coverage"].items() if c.get("value") == 0]
+        self.assertTrue(any(k.startswith("camera_") for k in zero), skipped["coverage"])
+
+    def test_trailer_not_labelled(self):
+        skipped = self._skip("TRUCKDRIVE_EGO_SKIP_SCENE", "ego_labels_incomplete")
+        self.assertGreaterEqual(skipped["details"]["ego_cab_share"], 0.95)
+        self.assertLess(skipped["details"]["ego_trailer_share"], 0.95)
 
 
 if __name__ == "__main__":

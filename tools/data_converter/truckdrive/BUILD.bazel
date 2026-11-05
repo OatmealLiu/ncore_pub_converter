@@ -17,7 +17,11 @@ load("@ncore_pip_deps//:requirements.bzl", "requirement")
 load("@rules_python//python:defs.bzl", "py_binary", "py_library")
 load("//bazel/pytest:defs.bzl", "pytest_test")
 
-exports_files(["valid_scenes.txt"])
+exports_files([
+    "ego_labelled_scenes.txt",
+    "convert_args_ncorev2.txt",
+    "valid_scenes.txt",
+])
 
 # TruckDrive specific utilities: sensor maps, TF tree, zip readers, class taxonomy
 py_library(
@@ -25,6 +29,7 @@ py_library(
     srcs = ["utils.py"],
     deps = [
         requirement("numpy"),
+        requirement("pillow"),
         requirement("scipy"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
@@ -36,7 +41,14 @@ py_library(
 py_library(
     name = "pylib",
     srcs = [
+        "checks.py",
         "converter.py",
+        "inventory.py",
+    ],
+    data = [
+        "ego_labelled_scenes.txt",
+        "rig_origin.json",
+        "template_dims.tsv",
     ],
     # used by //tools/data_converter:smoke_test
     visibility = ["//tools/data_converter:__pkg__"],
@@ -44,6 +56,8 @@ py_library(
         ":pylib_utils",
         requirement("click"),
         requirement("numpy"),
+        requirement("pillow"),
+        requirement("scipy"),
         requirement("tqdm"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
@@ -80,17 +94,46 @@ pytest_test(
         requirement("scipy"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
+        "//tools/data_converter:pylib_converter_test_utils",
+        "//tools/data_converter:pylib_converter_utils",
     ],
 )
 
 # Data-free unit tests (runs in CI)
 pytest_test(
     name = "pytest_utils",
-    srcs = ["utils_test.py"],
+    srcs = [
+        "synthetic_scene.py",
+        "utils_test.py",
+    ],
     python_versions = ["3.11"],
     deps = [
         ":pylib_utils",
+        "//ncore:pylib",
         requirement("numpy"),
+        requirement("pillow"),
         requirement("scipy"),
+        requirement("universal_pathlib"),
+    ],
+)
+
+# Data-free tests of the converter on tiny synthetic scenes (runs in CI)
+pytest_test(
+    name = "pytest_converter_unit",
+    size = "large",  # ~20 conversions of synthetic scenes
+    srcs = [
+        "converter_unit_test.py",
+        "synthetic_scene.py",
+    ],
+    python_versions = ["3.11"],
+    deps = [
+        ":pylib",
+        ":pylib_utils",
+        "//ncore:pylib",
+        "//tools/data_converter:pylib_validate_sequence",
+        requirement("numpy"),
+        requirement("pillow"),
+        requirement("scipy"),
+        requirement("universal_pathlib"),
     ],
 )

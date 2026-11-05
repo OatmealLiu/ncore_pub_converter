@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "dataset": "truckdrive",
+  "source_frame": "truckdrive:velodyne",
+  "definition": "road plane below the TF base_link (plausibly the rear-axle centre), x, y of base_link; velodyne axes kept (the base_link rotation is recorded, not applied)",
+  "method": "tf_frame_on_road",
+  "mode": "tf_frame_on_road",
+  "tf_frame": "base_link",
+  "axle_height_m": 0.56,
+  "axle_height_m_by_batch": {},
+  "nominal": {
+    "axle_height_m": 0.48,
+    "source": "22.5-inch truck tyre loaded radius 0.47-0.52 m; COM plane fit under base_link on scene_6_62 0.478 m"
+  },
+  "measurement": {
+    "tool": "measure_rig_origin --anchor-xy-json base_link_anchors.json --group-key truckdrive_batch (road plane under the TF base_link; fused 7 Aeva + 3 Ouster fits of the old clips)",
+    "input_root": "/lustre/fs12/portfolios/nvr/projects/nvr_dvl_research/users/mingxuanl/datasets/ncoreV4/truckdrive (old clips, velodyne rig)",
+    "source_json": "ncoreV4_conversion_logs/_measure2/20261105_041239/road_truckdrive.json",
+    "scenes": "ego_labelled_scenes.txt (the 103 selected scenes, batches 28-44)",
+    "date": "2026-11-05",
+    "sequences": 103,
+    "median_m": 0.5622,
+    "iqr_m": 0.0273,
+    "within_0p05_of_constant": 0.971,
+    "max_abs_deviation_m": 0.103,
+    "by_batch": {
+      "28": {
+        "n": 9,
+        "median_m": 0.565
+      },
+      "35": {
+        "n": 16,
+        "median_m": 0.578
+      },
+      "36": {
+        "n": 4,
+        "median_m": 0.538
+      },
+      "37": {
+        "n": 1,
+        "median_m": 0.535
+      },
+      "38": {
+        "n": 19,
+        "median_m": 0.577
+      },
+      "40": {
+        "n": 5,
+        "median_m": 0.566
+      },
+      "41": {
+        "n": 8,
+        "median_m": 0.555
+      },
+      "42": {
+        "n": 12,
+        "median_m": 0.554
+      },
+      "44": {
+        "n": 29,
+        "median_m": 0.551
+      }
+    },
+    "rule": {
+      "n": true,
+      "iqr": true,
+      "nominal": false
+    },
+    "rule_met": false,
+    "decision": "One constant 0.56 m, no per-batch values (round-1 review M3 e / D1). The rule misses only the nominal 0.48 +- 0.05 m; accepted by the user on 2026-11-05. Likely cause: the TF is identical in every batch, but velodyne sits ~0.14 m higher above the road in batches 21-44 than in 5-12 (the dropped Aeva-only batches)."
+  },
+  "vehicle": null
+}

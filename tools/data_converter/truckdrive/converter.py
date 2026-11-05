@@ -17,16 +17,20 @@
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
 import logging
+import shutil
 
-from collections import defaultdict
-from dataclasses import dataclass
-from typing import Any, Dict, List, Literal, Optional, Tuple, cast
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Literal, Mapping, Optional, Tuple, cast
 
 import click
 import numpy as np
 import tqdm
 
+from PIL import Image
 from upath import UPath
 
 from ncore.impl.common.transformations import HalfClosedInterval, MotionCompensator, PoseInterpolator, se3_inverse
@@ -45,33 +49,57 @@ from ncore.impl.data.v4.components import (
     MasksComponent,
     PosesComponent,
     RadarSensorComponent,
+    SequenceComponentGroupsReader,
     SequenceComponentGroupsWriter,
 )
 from ncore.impl.data.v4.types import ComponentGroupAssignments
-from ncore.impl.data_converter.base import FileBasedDataConverter, FileBasedDataConverterConfig
-from tools.data_converter.cli import cli
+from ncore.impl.data_converter.base import BaseDataConverterConfig, FileBasedDataConverter
+from tools.data_converter.cli import cli, public_converter_options
 from tools.data_converter.converter_utils import (
+    RIG_FRAME_NOTE,
+    FrameAccounting,
+    PublicConverterConfig,
+    RigOrigin,
+    RigOriginPosesWriter,
+    converter_provenance,
     extend_pose_timeline,
     label_window_meta,
     longest_label_run,
     points_to_rays,
+    read_rig_origin_config,
     restrict_pose_timeline,
     select_sequence_ids,
-    unique_increasing,
+    sequence_meta_extras,
     write_sequence_meta,
 )
 from tools.data_converter.truckdrive.utils import (
+    AEVA7,
     AEVA_COL,
     AEVA_DIR,
+    AEVA_MIN_RANGE_M,
     AEVA_N_COLUMNS,
     AEVA_REFERENCE_FRAME,
     AEVA_SENSOR_FRAMES,
+    AEVA_SNAPSHOT_VERIFICATION,
     BBOX_DIR,
     CAMERA_DIR,
     CAMERA_READOUT_US,
+    CAMS11,
+    DEFAULT_MIN_SENSOR_COVERAGE,
+    DONE_DIR,
+    EGO_CLASSES,
+    KNOWN_CAMERA_PERIODS_US,
+    LABEL_MAPPING,
+    MASK_BLACK_MAX,
+    MASK_DILATE_PX,
+    MASK_EXPECTED_SHARE,
+    MASK_FRAMES,
+    MASK_NAME_INVALID,
+    MIN_EGO_LABEL_SHARE,
     OUSTER_COL,
     OUSTER_DIR,
     OUSTER_N_COLUMNS,
+    OUSTER_SWEEP_PERIOD_US,
     POSE_MAX_RESIDUAL_M,
     RADAR_COL,
     RADAR_DIR,
@@ -79,19 +107,44 @@ from tools.data_converter.truckdrive.utils import (
     RADAR_REFERENCE_FRAME,
     RADAR_SENSOR_FRAMES,
     RIG_FRAME,
+    SENSOR_SETS,
+    STAGING_DIR,
+    STATIC_CLASSES,
     TIME_OFFSET_US,
+    UNKNOWN_VEHICLE_CLASS,
+    VEHICLE_COARSE_ID,
+    BoxFrames,
     SceneArchive,
+    SceneSkipped,
+    SensorCoverage,
+    SensorSelection,
     TFTree,
     aeva_intensity,
-    box_time_lag_us,
+    aeva_unit_frames,
+    black_border_mask,
+    box_time_lag_for_scene,
     box_to_bbox3_array,
+    camera_frames_in_interval,
+    camera_kind,
+    dedupe_ego_boxes,
+    expected_frames,
     list_scenes,
+    load_template_dims,
     map_class,
+    mask_image,
+    matches_template,
     ncore_sensor_id,
+    nominal_period_us,
     ns_to_us,
+    ouster_time_shift_us,
+    ouster_unit_coverage,
     parse_trajectory,
     read_points,
+    rig_origin_for_scene,
+    select_sensors,
     trim_trajectory,
+    write_done_marker,
+    write_skipped_tsv,
 )
 
 
@@ -100,7 +153,6 @@ from tools.data_converter.truckdrive.utils import (
 SEQUENCE_INTERVAL_MARGIN_US = 100_000
 
 # Range filters (self returns of the truck)
-AEVA_MIN_RANGE_M = 1.0
 OUSTER_MIN_RANGE_M = 1.0
 RADAR_MIN_RANGE_M = 0.1
 
@@ -118,6 +170,15 @@ MIN_LABELLED_SECONDS = 10.0
 LABEL_MARGIN_PERIODS = 0.45
 LABEL_MARGIN_AFTER_MIN_US = CAMERA_READOUT_US + 10_000
 
+PACKAGE_DIR = UPath(__file__).parent
+RIG_ORIGIN_JSON = PACKAGE_DIR / "rig_origin.json"
+TEMPLATE_DIMS_TSV = PACKAGE_DIR / "template_dims.tsv"
+
+AEVA_PER_POINT_TIME = {
+    "snapshot": "snapshot: cloud ego-motion compensated by the source to the file timestamp",
+    "deskew": "assumed: t = ts + time_offset + aeva_time_shift_ms",
+}
+
 
 # -----------------------------------------------------------------------------
 # Config
@@ -125,7 +186,7 @@ LABEL_MARGIN_AFTER_MIN_US = CAMERA_READOUT_US + 10_000
 
 
 @dataclass(kw_only=True, slots=True)
-class TruckDriveConverter4Config(FileBasedDataConverterConfig):
+class TruckDriveConverter4Config(PublicConverterConfig):
     """Configuration for TruckDrive to NCore V4 conversion."""
 
     sequence_ids: Optional[Tuple[str, ...]] = None
@@ -141,12 +202,378 @@ class TruckDriveConverter4Config(FileBasedDataConverterConfig):
     class_taxonomy: Literal["coarse", "fine"] = "coarse"
     keep_ego_vehicle: bool = False
     # Trajectory sanity (see POSE_MAX_RESIDUAL_M): end poses farther off the smooth trajectory are trimmed, scenes
-    # still farther off inside are refused
+    # still farther off inside are skipped
     max_pose_residual_m: float = POSE_MAX_RESIDUAL_M
-    # Convert only the scene's longest run of consecutive label instants (refusing scenes whose run is shorter
+    # Convert only the scene's longest run of consecutive label instants (skipping scenes whose run is shorter
     # than min_labelled_seconds), so the whole converted scene is labelled at its label rate
     trim_to_labels: bool = True
     min_labelled_seconds: float = MIN_LABELLED_SECONDS
+    # Sensor set: "all" writes every sensor found; "cams11_aeva7_ouster3" (2.0 production) writes exactly the 11
+    # cameras, 7 Aeva and 3 Ouster units ("cams11_aeva7": no Ouster), and only scenes where each covers at least
+    # min_sensor_coverage of the clip
+    sensor_set: Literal["all", "cams11_aeva7", "cams11_aeva7_ouster3"] = "all"
+    min_sensor_coverage: float = DEFAULT_MIN_SENSOR_COVERAGE
+    # With a v2 sensor set: ego_cab and ego_trailer must each be labelled at this share of the label instants
+    # (None: MIN_EGO_LABEL_SHARE; no effect with sensor_set "all"); needs keep_ego_vehicle
+    min_ego_label_share: Optional[float] = None
+    # Invalid-pixel masks: the black border caps of the provider's undistortion
+    invalid_masks: bool = True
+    mask_frames: int = MASK_FRAMES
+    mask_black_max: int = MASK_BLACK_MAX
+    mask_dilate_px: int = MASK_DILATE_PX
+    # Vehicle tracks with template-sized boxes (approved rows of template_dims.tsv)
+    template_dims_policy: Literal["keep", "unknown_vehicle"] = "unknown_vehicle"
+    template_dims_table: Optional[str] = None
+    # Replace an existing converted scene
+    overwrite: bool = False
+
+    def __post_init__(self) -> None:
+        super(TruckDriveConverter4Config, self).__post_init__()
+        if self.sensor_set != "all" and (
+            self.camera_ids or self.lidar_ids or self.radar_ids or self.no_cameras or self.no_lidars
+        ):
+            raise ValueError(f"--sensor-set {self.sensor_set} fixes the sensors; drop the camera / lidar selection")
+        if not 0.0 <= self.min_sensor_coverage <= 1.0:
+            raise ValueError(f"--min-sensor-coverage {self.min_sensor_coverage} outside [0, 1]")
+        if self.sensor_set != "all" and not self.keep_ego_vehicle:
+            raise ValueError(
+                f"--sensor-set {self.sensor_set} requires --keep-ego-vehicle (both ego labels are required)"
+            )
+        if self.min_ego_label_share is not None and not 0.0 <= self.min_ego_label_share <= 1.0:
+            raise ValueError(f"--min-ego-label-share {self.min_ego_label_share} outside [0, 1]")
+
+
+# -----------------------------------------------------------------------------
+# Scene plan (shared with the inventory)
+# -----------------------------------------------------------------------------
+
+
+@dataclass
+class ScenePlan:
+    """Everything decided before any sensor is read: trajectory, labelled run, interval, boxes (velodyne frame)"""
+
+    scene: str
+    batch: int
+    tf: TFTree
+    pose_ts_us: np.ndarray  # trajectory pose times (trimmed)
+    T_world_rig_scene: np.ndarray  # [N, 4, 4] float64, restricted to the interval when trimmed to labels
+    pose_timestamps_us: np.ndarray
+    interval: HalfClosedInterval
+    label_window: Optional[Dict[str, Any]]
+    box_frames: BoxFrames
+    aeva_ts_by_sync_key: Dict[int, int]
+    box_time_lag_us: int
+    box_lag_source: str
+    notes: Dict[str, Any] = field(default_factory=dict)
+
+
+def read_box_frames(
+    archive: SceneArchive,
+    aeva_ts_by_sync_key: Dict[int, int],
+    batch: int,
+    taxonomy: str,
+    keep_ego: bool,
+    logger: logging.Logger,
+) -> Tuple[BoxFrames, int, str]:
+    """``(box time, kept boxes)`` per annotation file of a sync key with a trajectory pose, in time order, plus the
+    box time lag and its source.
+
+    Boxes are in the ``velodyne`` frame at the Aeva timestamp of their sync key minus the scene's box time lag
+    (``box_time_lag_for_scene``: the batch table, 27.9 ms, or the median annotation file-name lag where those lags
+    are irregular, as in batch 1). Kept boxes: a mapped (not DontCare) class and valid 3D. Annotations of sync keys
+    without a trajectory pose are skipped.
+    """
+    frames: BoxFrames = []
+    members = archive.members("annotations", f"{BBOX_DIR}/", ".json")
+    posed = [m for m in members if m[1] in aeva_ts_by_sync_key]
+    missing_pose = len(members) - len(posed)
+    file_lags_us = [aeva_ts_by_sync_key[k] - int(ns_to_us(t)) for t, k, _ in posed]
+    lag_us, lag_source = box_time_lag_for_scene(file_lags_us, batch)
+    if posed:
+        logger.info(
+            f"Boxes at the Aeva timestamp - {lag_us} us ({lag_source}; annotation file-name lags "
+            f"{np.percentile(file_lags_us, 5):.0f}..{np.percentile(file_lags_us, 95):.0f} us)"
+        )
+    for _, sync_key, member in posed:
+        ts_us = aeva_ts_by_sync_key[sync_key] - lag_us
+        raw: Any = archive.read_json("annotations", member)
+        if isinstance(raw, dict):
+            raw = list(raw.values())
+        objects = cast(List[Dict[str, Any]], [o for o in raw if isinstance(o, dict)])
+        boxes = []
+        for obj in objects:
+            class_id = map_class(str(obj.get("class-id", "")), taxonomy, keep_ego)
+            bbox = box_to_bbox3_array(obj) if class_id is not None else None
+            if class_id is not None and bbox is not None:
+                boxes.append((obj, class_id, bbox))
+        frames.append((ts_us, boxes))
+    if missing_pose:
+        logger.warning(f"Skipped {missing_pose} annotation files without a trajectory pose")
+    return sorted(frames, key=lambda f: f[0]), lag_us, lag_source
+
+
+def plan_scene(
+    archive: SceneArchive,
+    scene: str,
+    *,
+    taxonomy: str = "coarse",
+    keep_ego: bool = False,
+    max_pose_residual_m: float = POSE_MAX_RESIDUAL_M,
+    trim_to_labels: bool = True,
+    min_labelled_seconds: float = MIN_LABELLED_SECONDS,
+    logger: Optional[logging.Logger] = None,
+) -> ScenePlan:
+    """Trajectory parse and trimming, boxes, the labelled run (ego boxes ignored), the interval and
+    ``label_window``, all in the ``velodyne`` frame. Raises ``SceneSkipped`` (``pose_residual``,
+    ``short_labelled_run``)."""
+    log = logger or logging.getLogger(__name__)
+    batch = int(scene.split("_")[1])
+    tf = TFTree(archive.read_json("calibrations", "calib_tf_tree_full.json"))
+
+    poses_zip = archive.zip("poses")
+    assert poses_zip is not None, f"{scene}: no poses.zip"
+    sync_keys, pose_t_ns, T_world_aeva = parse_trajectory(poses_zip.read("gt_trajectory.txt").decode())
+    assert len(pose_t_ns) >= 2, f"{scene}: fewer than two trajectory poses"
+    # Trim end poses off the smooth trajectory and skip scenes with pose glitches inside
+    lo, hi, max_residual = trim_trajectory(
+        (pose_t_ns - pose_t_ns[0]) / 1e9, T_world_aeva[:, :3, 3], max_pose_residual_m
+    )
+    if max_residual > max_pose_residual_m:
+        raise SceneSkipped(
+            scene,
+            "pose_residual",
+            details=f"a trajectory pose is {max_residual:.2f} m off the smooth trajectory (limit {max_pose_residual_m} m)",
+        )
+    if lo or hi < len(pose_t_ns):
+        log.warning(
+            f"Trimmed {lo} leading and {len(pose_t_ns) - hi} trailing trajectory poses "
+            f"(> {max_pose_residual_m} m off the smooth trajectory)"
+        )
+        sync_keys, pose_t_ns, T_world_aeva = sync_keys[lo:hi], pose_t_ns[lo:hi], T_world_aeva[lo:hi]
+    pose_ts_us = ns_to_us(pose_t_ns)
+    aeva_ts_by_sync_key: Dict[int, int] = {int(k): int(t) for k, t in zip(sync_keys, pose_ts_us)}
+
+    T_world_rig_scene = T_world_aeva @ tf.transform(RIG_FRAME, AEVA_REFERENCE_FRAME)
+    pose_timestamps_us = pose_ts_us
+    seq_start_us = int(pose_ts_us[0]) - SEQUENCE_INTERVAL_MARGIN_US
+    seq_end_us = int(pose_ts_us[-1]) + SEQUENCE_INTERVAL_MARGIN_US
+
+    box_frames, lag_us, lag_source = read_box_frames(archive, aeva_ts_by_sync_key, batch, taxonomy, keep_ego, log)
+    label_window: Optional[Dict[str, Any]] = None
+    if trim_to_labels:
+        # label instants: annotation files with a kept non-ego box (the interval does not depend on the ego flag)
+        instants = [ts for ts, boxes in box_frames if any(c not in EGO_CLASSES for _, c, _ in boxes)]
+        run = longest_label_run(instants)
+        if run is None or not run.reaches(min_labelled_seconds):
+            labelled_s = run.duration_us / 1e6 if run is not None else 0.0
+            raise SceneSkipped(
+                scene,
+                "short_labelled_run",
+                details=f"longest run of labelled samples is {labelled_s:.2f} s, shorter than {min_labelled_seconds} s",
+            )
+        margin_before_us = int(LABEL_MARGIN_PERIODS * run.period_us)
+        margin_after_us = max(margin_before_us, LABEL_MARGIN_AFTER_MIN_US)
+        label_window = label_window_meta(
+            run,
+            seq_start_us,
+            seq_end_us,
+            max_label_gap_us=int(1.5 * run.period_us),
+            min_labelled_s=min_labelled_seconds,
+            policy="longest_run",
+            margin_before_us=margin_before_us,
+            margin_after_us=margin_after_us,
+        )
+        seq_start_us, seq_end_us = run.first_us - margin_before_us, run.last_us + margin_after_us
+        T_world_rig_scene, pose_timestamps_us = restrict_pose_timeline(
+            T_world_rig_scene, pose_ts_us, seq_start_us, seq_end_us
+        )
+        log.info(
+            f"Labelled run: {run.instants} instants at {1e6 / max(run.period_us, 1):.1f} Hz, "
+            f"{run.duration_us / 1e6:.2f} s of {(label_window['source_interval_us'][1] - label_window['source_interval_us'][0]) / 1e6:.2f} s"
+        )
+    interval = HalfClosedInterval.from_start_end(seq_start_us, seq_end_us)
+    return ScenePlan(
+        scene=scene,
+        batch=batch,
+        tf=tf,
+        pose_ts_us=pose_ts_us,
+        T_world_rig_scene=T_world_rig_scene,
+        pose_timestamps_us=pose_timestamps_us,
+        interval=interval,
+        label_window=label_window,
+        box_frames=box_frames,
+        aeva_ts_by_sync_key=aeva_ts_by_sync_key,
+        box_time_lag_us=lag_us,
+        box_lag_source=lag_source,
+    )
+
+
+# -----------------------------------------------------------------------------
+# Sensor selection and coverage (shared with the inventory)
+# -----------------------------------------------------------------------------
+
+
+@dataclass
+class SceneSensors:
+    """Sensors found in a scene and the selection to write"""
+
+    selection: SensorSelection
+    camera_period_us: int
+    aeva_period_us: int
+    aeva_expected: int
+    aeva_files_in_interval: int
+    camera_names: Dict[str, str]  # camera id -> Leopard name (written cameras)
+    ouster: Dict[str, str]  # Ouster id -> folder name (written Ouster)
+    radars: List[str]  # radar ids (written)
+    ouster_expected: int = 0  # frames expected per Ouster unit at OUSTER_SWEEP_PERIOD_US
+
+
+def found_sensors(archive: SceneArchive, tf: TFTree) -> Tuple[List[str], Dict[str, str], Dict[str, str], List[str]]:
+    """(every sensor id in the source, camera id -> name, Ouster id -> name, radar ids)"""
+    camera_names = {ncore_sensor_id(f"camera_leopard_{n}"): n for n in archive.subfolders("camera", f"{CAMERA_DIR}/")}
+    aeva = [ncore_sensor_id(f) for f in AEVA_SENSOR_FRAMES.values() if f in tf]
+    ouster = {ncore_sensor_id(f"lidar_ouster_{n}"): n for n in archive.subfolders("lidar", f"{OUSTER_DIR}/")}
+    radars = [ncore_sensor_id(f) for f in RADAR_SENSOR_FRAMES.values() if f in tf] if archive.zip("radar") else []
+    return list(camera_names) + aeva + list(ouster) + radars, camera_names, ouster, radars
+
+
+def scene_sensors(
+    archive: SceneArchive,
+    plan: ScenePlan,
+    sensor_set: str,
+    threshold: float,
+    *,
+    exact_aeva: bool,
+    logger: Optional[logging.Logger] = None,
+) -> SceneSensors:
+    """Sensors to write and their coverage of the interval (TD-R3). With ``cams11_aeva7`` the camera coverage is
+    exact; the Aeva units' is exact with ``exact_aeva`` (the inventory) and otherwise only an upper bound from the
+    file listing (the converter, which measures it after writing)."""
+    log = logger or logging.getLogger(__name__)
+    tf, interval = plan.tf, plan.interval
+    found, camera_names, ouster_names, radars = found_sensors(archive, tf)
+    calibrations_zip = archive.zip("calibrations")
+    calibration_files = set(calibrations_zip.namelist()) if calibrations_zip is not None else set()
+
+    names = CAMS11 if sensor_set != "all" else tuple(camera_names.values())
+    camera_ts: Dict[str, np.ndarray] = {}
+    camera_reason: Dict[str, str] = {}
+    for name in names:
+        camera_id = ncore_sensor_id(f"camera_leopard_{name}")
+        if f"camera_leopard_{name}" not in tf:
+            camera_reason[camera_id] = "no_tf"
+        elif f"calib_camera_leopard_{name}.json" not in calibration_files:
+            camera_reason[camera_id] = "no_calib"
+        members = archive.members("camera", f"{CAMERA_DIR}/{name}/images/", ".jpg")
+        if not members:
+            camera_reason.setdefault(camera_id, "no_images")
+        camera_ts[camera_id] = ns_to_us([m[0] for m in members]).astype(np.int64) if members else np.zeros(0, np.int64)
+    camera_period = nominal_period_us(list(camera_ts.values()))
+    if camera_period and not any(abs(camera_period - p) <= 0.1 * p for p in KNOWN_CAMERA_PERIODS_US):
+        log.warning(f"{plan.scene}: camera period {camera_period} us is not 66.7 / 100 / 200 ms")
+    camera_expected = expected_frames(interval, camera_period, CAMERA_READOUT_US)
+    cameras: Dict[str, SensorCoverage] = {}
+    for camera_id, ts in camera_ts.items():
+        if camera_id in camera_reason:
+            cameras[camera_id] = SensorCoverage(camera_id, 0, camera_expected, camera_period, camera_reason[camera_id])
+            continue
+        frames, _ = camera_frames_in_interval(ts, interval)
+        cameras[camera_id] = SensorCoverage(camera_id, len(frames), camera_expected, camera_period)
+
+    counts, files_in_interval, aeva_period = aeva_unit_frames(archive, tf, interval, exact=exact_aeva)
+    aeva_expected = expected_frames(interval, aeva_period)
+    aeva: Dict[str, SensorCoverage] = {}
+    upper_bound_fails = aeva_expected > 0 and files_in_interval / aeva_expected < threshold
+    for unit in AEVA7:
+        if unit not in tf:
+            aeva[unit] = SensorCoverage(unit, 0, aeva_expected, aeva_period, "no_tf")
+        elif exact_aeva:
+            kept = counts.get(unit) or 0
+            aeva[unit] = SensorCoverage(unit, kept, aeva_expected, aeva_period, "" if kept else "no_returns")
+        elif upper_bound_fails:
+            aeva[unit] = SensorCoverage(unit, files_in_interval, aeva_expected, aeva_period)
+        else:
+            aeva[unit] = SensorCoverage(unit, None, aeva_expected, aeva_period, "not_measured")
+
+    if sensor_set == "all":
+        written_cameras = [c for c, cov in cameras.items() if not cov.reason]
+        written_aeva = [u for u in AEVA7 if u in tf]
+        written_ouster = {i: n for i, n in ouster_names.items() if f"lidar_ouster_{n}" in tf}
+        selection = select_sensors(
+            {c: cameras[c] for c in written_cameras},
+            {u: aeva[u] for u in written_aeva},
+            written_cameras + written_aeva + list(written_ouster) + radars,
+            "all",
+            0.0,
+        )
+        return SceneSensors(
+            selection, camera_period, aeva_period, aeva_expected, files_in_interval,
+            {c: camera_names[c] for c in written_cameras}, written_ouster, radars,
+        )  # fmt: skip
+    wanted = SENSOR_SETS[sensor_set] or ()
+    ouster: Dict[str, SensorCoverage] = {}
+    for unit in (u for u in wanted if u.startswith("lidar_ouster_")):
+        name = unit[len("lidar_ouster_") :]
+        listing = archive.members("lidar", f"{OUSTER_DIR}/{name}/points/", ".bin")
+        cov = ouster_unit_coverage(unit, ns_to_us([m[0] for m in listing]).tolist() if listing else [],
+                                   interval, unit in tf)  # fmt: skip
+        if exact_aeva and not cov.reason:  # the inventory counts the full sweeps the converter will write
+            kept = len(ouster_sweep_windows(archive, name, interval, ouster_time_shift_us(unit, plan.batch)))
+            cov = SensorCoverage(unit, kept, cov.expected, cov.period_us, "" if kept else "no_sweeps")
+        ouster[unit] = cov
+    selection = select_sensors(cameras, aeva, found, sensor_set, threshold, ouster)
+    return SceneSensors(
+        selection,
+        camera_period,
+        aeva_period,
+        aeva_expected,
+        files_in_interval,
+        {c: c[len("camera_") :] for c in selection.cameras},
+        {u: u[len("lidar_ouster_") :] for u in selection.ouster},
+        [],
+        expected_frames(interval, OUSTER_SWEEP_PERIOD_US),
+    )
+
+
+def ouster_sweep_windows(
+    archive: SceneArchive, name: str, interval: HalfClosedInterval, shift_us: int = 0
+) -> List[Tuple[int, int]]:
+    """Windows of the full sweeps of an Ouster unit the converter writes: span >= OUSTER_MIN_SWEEP_SPAN_NS (3 ms
+    packets are not sweeps), returns beyond OUSTER_MIN_RANGE_M, window inside the interval, start and end after the
+    previous written sweep's"""
+    out: List[Tuple[int, int]] = []
+    for t_ns, _, member in archive.members("lidar", f"{OUSTER_DIR}/{name}/points/", ".bin"):
+        if int(ns_to_us(t_ns)) not in interval and int(ns_to_us(t_ns + 200_000_000)) not in interval:
+            continue  # the sweep cannot overlap the interval (rel_time < 200 ms)
+        pts = read_points(archive.read("lidar", member), OUSTER_N_COLUMNS, np.float32)
+        if not len(pts):
+            continue
+        rel_ns = pts[:, OUSTER_COL["rel_time_ns"]].astype(np.int64)
+        if rel_ns.max() - rel_ns.min() < OUSTER_MIN_SWEEP_SPAN_NS:
+            continue
+        keep = np.linalg.norm(pts[:, :3].astype(np.float64), axis=1) > OUSTER_MIN_RANGE_M
+        if not keep.any():
+            continue
+        ts = ns_to_us(t_ns + rel_ns[keep] + 1000 * shift_us)
+        window = (int(ts.min()), int(ts.max()))
+        if window[0] not in interval or window[1] not in interval:
+            continue
+        if out and (window[0] <= out[-1][0] or window[1] <= out[-1][1]):
+            continue
+        out.append(window)
+    return out
+
+
+def ego_label_shares(plan: "ScenePlan") -> Dict[str, float]:
+    """Per ego class: the share of the label instants in the interval (annotation files with a non-ego box) that
+    hold a box of the class; the plan must be made with keep_ego"""
+    frames = [(ts, boxes) for ts, boxes in plan.box_frames if ts in plan.interval]
+    instants = {ts for ts, boxes in frames if any(c not in EGO_CLASSES for _, c, _ in boxes)}
+    out: Dict[str, float] = {}
+    for cls in sorted(EGO_CLASSES):
+        covered = {ts for ts, boxes in frames if any(c == cls for _, c, _ in boxes)}
+        out[cls] = round(len(covered & instants) / len(instants), 4) if instants else 0.0
+    return out
 
 
 # -----------------------------------------------------------------------------
@@ -160,39 +587,51 @@ class TruckDriveConverter4(FileBasedDataConverter):
     Frames, timing and sensors (verified on the data, see ``tmp_reports``/README for the evidence):
 
     - Rig / ego poses: ``gt_trajectory.txt`` is the pose of ``lidar_aeva_forward_center_wide`` at the Aeva
-      frame timestamps (10 Hz) in a scene-local world frame (not gravity aligned, no geo-reference). The rig is
-      the FLU ``velodyne`` frame on the cab (the frame of the 3D boxes):
-      ``T_world_rig = T_world_aeva @ T_aeva_velodyne``. The first rig pose is the static
-      ``world -> world_global`` anchor. Timestamps are scene-relative; ``TIME_OFFSET_US`` is added. End poses
-      more than ``max_pose_residual_m`` off the smooth trajectory are trimmed, and scenes with such poses inside
-      are refused (see ``POSE_MAX_RESIDUAL_M``).
+      frame timestamps (10 Hz) in a scene-local world frame (not gravity aligned, no geo-reference). Internally
+      the rig is the FLU ``velodyne`` frame on the cab (the frame of the 3D boxes):
+      ``T_world_velodyne = T_world_aeva @ T_aeva_velodyne``. The stored rig is ``velodyne`` moved to the road below
+      the TF ``base_link`` (rear axle): ``base_link`` x, y, z minus the axle height of ``rig_origin.json``,
+      ``velodyne`` axes kept (``RigOriginPosesWriter`` re-expresses extrinsics, trajectory and anchor; cuboids
+      follow). The first rig pose is the static ``world -> world_global`` anchor. Timestamps are scene-relative;
+      ``TIME_OFFSET_US`` is added. End poses more than ``max_pose_residual_m`` off the smooth trajectory are
+      trimmed, and scenes with such poses inside are skipped (see ``POSE_MAX_RESIDUAL_M``).
+    - Sensor set: ``--sensor-set cams11_aeva7_ouster3`` (2.0) writes exactly the 11 cameras of ``CAMS11``, the 7 Aeva
+      and the 3 Ouster units (``cams11_aeva7``: no Ouster), and only scenes in which each covers at least
+      ``min_sensor_coverage`` of the clip (frames written against the frames expected at the sensor's period; Ouster:
+      full sweeps at 100 ms) and in which ``ego_cab`` and ``ego_trailer`` each cover ``min_ego_label_share`` of the
+      label instants. Other scenes are skipped with a done marker and a row in ``skipped_scenes.tsv``; clips are
+      written to ``.staging`` and moved into place only after a post-check.
     - Extrinsics: static, from the per-scene ROS TF tree (rigs vary between batches).
     - Cameras: 8, 11 or 15 Leopard cameras (3848x2168), images already undistorted -> ideal pinhole from the
       ``CameraInfo`` K. Rolling shutter (top to bottom), frame ``[ts, ts + CAMERA_READOUT_US]``: the file
-      timestamp is the readout start and the Aeva frame time (mid readout) is 27.9 ms later.
-    - Aeva (7 FMCW units): one joint cloud per frame in the forward-center frame, already ego-motion
-      compensated to the file timestamp; split by ``sensor_id`` into one lidar per unit in its own frame. The
-      absolute time base of ``time_offset_ns`` could not be verified, so by default the cloud is stored as a
-      snapshot at the file timestamp (world geometry exact); ``--aeva-time-mode deskew`` decompensates with an
-      assumed shift. Raw per-point fields (incl. ``time_offset_ns``) are kept as frame generic data.
-    - Ouster (OS1/OS0-128): raw per-sensor sweeps with per-point time ``file_ts + rel_time``; packet-mode
-      batches (3 ms packets) are skipped.
+      timestamp is the readout start and the Aeva frame time (mid readout) is 27.9 ms later. The black border caps
+      left by the provider's undistortion are stored as the camera mask ``invalid`` (255 = no image content).
+    - Aeva (7 FMCW units): one joint cloud per frame in the forward-center frame, ego-motion compensated by the
+      source to the file timestamp (verified, ``AEVA_SNAPSHOT_VERIFICATION``); split by ``sensor_id`` into one
+      lidar per unit in its own frame and stored as a snapshot at the file timestamp; ``--aeva-time-mode deskew``
+      decompensates with an assumed shift. Raw per-point fields (incl. ``time_offset_ns``) are kept as frame
+      generic data.
+    - Ouster (OS1/OS0-128): raw per-sensor sweeps with per-point time ``file_ts + rel_time`` (plus a unit's
+      ``OUSTER_TIME_SHIFT_US``, none needed: ``truckdrive-timing-check --mode ouster``); packet-mode batches (3 ms
+      packets) are skipped. Not written with ``cams11_aeva7``.
     - Radar (Conti ARS540): joint 20 Hz cloud split by ``sensor_id`` 1-8 into the sensor frames (ids 9/10 have
-      no extrinsic and are dropped); all detections at the file timestamp.
-    - Cuboids: in the ``velodyne`` (= rig) frame at the Aeva timestamp of the ``sync_key`` minus 27.9 ms (minus
-      the median annotation file-name lag in batch 1; see ``box_time_lag_us``), geometric centre, yaw only. Track id = ``<class-id>:<Tracking_ID>``
-      (``Tracking_ID`` is numbered per class), falling back to the ``id`` field when it is a stable track id.
-    - Labelled part: sequential scenes label a central window only (e.g. 11 s of 16 s at 5 Hz), some just a few
-      samples. By default (``trim_to_labels``) only the longest run of consecutive label instants (gap <= 1.5
-      label periods) is converted: the interval runs from 0.45 label periods before its first instant to
-      max(0.45 periods, camera readout + 10 ms) after its last one, and the poses are interpolated at its
-      ends. Scenes whose run is shorter than ``min_labelled_seconds`` are refused. ``label_window`` in the
-      sequence meta data records the run and the full scene range.
+      no extrinsic and are dropped); all detections at the file timestamp. Not written with the v2 sensor sets.
+    - Cuboids: in the ``velodyne`` frame at the Aeva timestamp of the ``sync_key`` minus the box time lag (27.9 ms;
+      the batch table or the median annotation file-name lag where those lags are irregular), geometric centre,
+      yaw only. Track id = ``<class-id>:<Tracking_ID>`` (``Tracking_ID`` is numbered per class), falling back to
+      the ``id`` field when it is a stable track id. With ``--keep-ego-vehicle`` the recording truck's cab and
+      trailer become the tracks ``ego_cab`` / ``ego_trailer`` (one box per annotation file each). Vehicle tracks
+      with template-sized boxes become ``unknown_vehicle`` (``template_dims.tsv``).
+    - Labelled part: by default (``trim_to_labels``) only the longest run of consecutive label instants (gap <=
+      1.5 label periods; ego boxes do not count) is converted: the interval runs from 0.45 label periods before its
+      first instant to max(0.45 periods, camera readout + 10 ms) after its last one. Scenes whose run is shorter
+      than ``min_labelled_seconds`` are skipped. ``label_window`` records the run and the full scene range.
     """
 
     def __init__(self, config: TruckDriveConverter4Config) -> None:
         super().__init__(config)
 
+        self.config = config
         self.component_group_profile = config.component_group_profile
         self.store_type = config.store_type
         self.store_sequence_meta = config.store_sequence_meta
@@ -204,6 +643,23 @@ class TruckDriveConverter4(FileBasedDataConverter):
         self.max_pose_residual_m = config.max_pose_residual_m
         self.trim_to_labels = config.trim_to_labels
         self.min_labelled_seconds = config.min_labelled_seconds
+        self.sensor_set = config.sensor_set
+        self.min_sensor_coverage = config.min_sensor_coverage
+        self.min_ego_label_share = (
+            None
+            if config.sensor_set == "all"
+            else (MIN_EGO_LABEL_SHARE if config.min_ego_label_share is None else config.min_ego_label_share)
+        )
+        self.invalid_masks = config.invalid_masks
+        self.mask_frames = config.mask_frames
+        self.mask_black_max = config.mask_black_max
+        self.mask_dilate_px = config.mask_dilate_px
+        self.template_dims_policy = config.template_dims_policy
+        self.template_dims_path = UPath(config.template_dims_table) if config.template_dims_table else TEMPLATE_DIMS_TSV
+        self.overwrite = config.overwrite
+        self.rig_origin_mode = config.rig_origin
+        self.rig_origin_offset = config.rig_origin_offset_m
+        self.provenance = converter_provenance(config, converter_name="truckdrive-v4")
 
         self.logger = logging.getLogger(__name__)
 
@@ -222,141 +678,272 @@ class TruckDriveConverter4(FileBasedDataConverter):
     def from_config(config: TruckDriveConverter4Config) -> TruckDriveConverter4:
         return TruckDriveConverter4(config)
 
+    @classmethod
+    def convert(cls, config: BaseDataConverterConfig) -> None:
+        """Convert every requested scene; skipped scenes get a done marker and the run continues. Ends with
+        ``skipped_scenes.tsv`` and a summary."""
+        config = cast(TruckDriveConverter4Config, config)
+        logger = logging.getLogger(__name__)
+        out = UPath(config.output_dir)
+        counts: Counter = Counter()
+        skips: List[SceneSkipped] = []
+        for sid in cls.get_sequence_ids(config):
+            converter = cls.from_config(config)
+            try:
+                counts[converter.convert_scene(sid)] += 1
+            except SceneSkipped as skip:
+                logger.warning(str(skip))
+                write_done_marker(out, sid, produced=[], skip=skip, extra=converter.marker_extra())
+                skips.append(skip)
+                counts["skipped"] += 1
+        write_skipped_tsv(out)
+        reasons = Counter(s.reason for s in skips)
+        failing = Counter(sensor for s in skips for sensor in s.missing("camera_") + s.missing("lidar_"))
+        logger.info(
+            f"TruckDrive run: {dict(counts)}; skipped by reason {dict(reasons)}; failing sensors {dict(failing)}"
+        )
+        for s in skips:
+            values = [c.value for c in s.coverage.values() if c.value is not None]
+            logger.info(f"  skipped {s.scene}: {s.reason}, min coverage {min(values) if values else 'na'}")
+
+    def marker_extra(self, selection: Optional[SensorSelection] = None) -> Dict[str, Any]:
+        extra: Dict[str, Any] = {
+            "converter": {k: self.provenance.get(k) for k in ("name", "version", "git_commit")},
+            "sensor_set": self.sensor_set,
+        }
+        if selection is not None:
+            extra["coverage"] = {k: c.to_meta() for k, c in selection.coverage.items()}
+            extra["dropped_sensors"] = list(selection.dropped)
+        return extra
+
+    # -------------------------------------------------------------------------
+    # One scene
+    # -------------------------------------------------------------------------
+
     def convert_sequence(self, sequence_id: str) -> None:
-        """Convert a single TruckDrive scene to NCore V4 format."""
+        """Convert one scene (``SceneSkipped`` for a scene that is deliberately not converted)."""
+        self.convert_scene(sequence_id)
+
+    def convert_scene(self, sequence_id: str) -> str:
+        """Convert one scene into ``.staging``, check it, move it into place: "converted" | "already_converted".
+        Raises ``SceneSkipped`` for a scene that is deliberately not converted."""
+        final = self.output_dir / sequence_id
+        if (final / f"{sequence_id}.json").exists() and not self.overwrite:
+            self.logger.info(f"{sequence_id}: already converted")
+            if not (self.output_dir / DONE_DIR / f"{sequence_id}.json").exists():  # e.g. a crash after the rename
+                write_done_marker(self.output_dir, sequence_id, [sequence_id], None, self.marker_extra())
+            return "already_converted"
+        staging = self.output_dir / STAGING_DIR / sequence_id
         archive = SceneArchive(self.root_dir / sequence_id)
         try:
-            self._convert_scene(sequence_id, archive)
+            self.logger.info(f"Converting TruckDrive scene {sequence_id}")
+            plan = plan_scene(
+                archive,
+                sequence_id,
+                taxonomy=self.class_taxonomy,
+                keep_ego=self.keep_ego_vehicle,
+                max_pose_residual_m=self.max_pose_residual_m,
+                trim_to_labels=self.trim_to_labels,
+                min_labelled_seconds=self.min_labelled_seconds,
+                logger=self.logger,
+            )
+            sensors = scene_sensors(
+                archive, plan, self.sensor_set, self.min_sensor_coverage, exact_aeva=False, logger=self.logger
+            )
+            if self.sensor_set == "all":
+                sensors = self._restrict_to_active(sensors)
+            if self.sensor_set != "all" and not sensors.selection.complete:
+                raise SceneSkipped(
+                    sequence_id,
+                    "sensor_coverage",
+                    coverage=sensors.selection.coverage,
+                    threshold=self.min_sensor_coverage,
+                )
+            self._check_ego_labels(sequence_id, ego_label_shares(plan), "pre_check")
+            rig_origin = self._rig_origin(sequence_id, plan)
+            masks = self._invalid_masks(archive, plan, sensors) if self.invalid_masks else {}
+            _remove_tree(staging)
+            self._write_scene(staging, sequence_id, archive, plan, sensors, rig_origin, masks)
+            selection = self._post_check(staging / f"{sequence_id}.json", sensors)
+            if final.exists():  # only reachable with --overwrite
+                _remove_tree(final)
+            final.parent.mkdir(parents=True, exist_ok=True)
+            staging.rename(final)
+            write_done_marker(self.output_dir, sequence_id, [sequence_id], None, self.marker_extra(selection))
+            return "converted"
+        except BaseException:
+            _remove_tree(staging)
+            raise
         finally:
             archive.close()
 
-    def _convert_scene(self, sequence_id: str, archive: SceneArchive) -> None:
-        self.logger.info(f"Converting TruckDrive scene {sequence_id}")
-
-        tf = TFTree(archive.read_json("calibrations", "calib_tf_tree_full.json"))
-
-        # --- Trajectory (aeva forward center -> world) -> rig trajectory ------------------
-        poses_zip = archive.zip("poses")
-        assert poses_zip is not None, f"{sequence_id}: no poses.zip"
-        sync_keys, pose_t_ns, T_world_aeva = parse_trajectory(poses_zip.read("gt_trajectory.txt").decode())
-        assert len(pose_t_ns) >= 2, f"{sequence_id}: fewer than two trajectory poses"
-        # Trim end poses off the smooth trajectory (their sensor data and boxes fall outside the interval and are
-        # skipped) and refuse scenes with pose glitches inside
-        lo, hi, max_residual = trim_trajectory(
-            (pose_t_ns - pose_t_ns[0]) / 1e9, T_world_aeva[:, :3, 3], self.max_pose_residual_m
+    def _restrict_to_active(self, sensors: SceneSensors) -> SceneSensors:
+        """``--sensor-set all``: honour --camera-id / --lidar-id / --radar-id / --no-* (the v2 sets refuse them)"""
+        sel = sensors.selection
+        cameras = self.get_active_camera_ids(list(sel.cameras))
+        lidars = set(self.get_active_lidar_ids(list(sel.aeva) + list(sensors.ouster)))
+        radars = self.get_active_radar_ids(list(sensors.radars))
+        aeva = [u for u in sel.aeva if u in lidars]
+        ouster = {u: n for u, n in sensors.ouster.items() if u in lidars}
+        written = set(cameras) | set(aeva) | set(ouster) | set(radars)
+        selection = SensorSelection(
+            tuple(s for s in sel.sensors if s in written), tuple(cameras), tuple(aeva),
+            tuple(sel.dropped) + tuple(s for s in sel.sensors if s not in written), sel.coverage, sel.threshold,
+            tuple(ouster),
+        )  # fmt: skip
+        return dataclasses.replace(
+            sensors,
+            selection=selection,
+            camera_names={c: n for c, n in sensors.camera_names.items() if c in cameras},
+            ouster=ouster,
+            radars=list(radars),
         )
-        if max_residual > self.max_pose_residual_m:
-            raise ValueError(
-                f"{sequence_id}: a trajectory pose is {max_residual:.2f} m off the smooth trajectory "
-                f"(limit {self.max_pose_residual_m} m); scene not converted"
-            )
-        if lo or hi < len(pose_t_ns):
-            self.logger.warning(
-                f"Trimmed {lo} leading and {len(pose_t_ns) - hi} trailing trajectory poses "
-                f"(> {self.max_pose_residual_m} m off the smooth trajectory)"
-            )
-            sync_keys, pose_t_ns, T_world_aeva = sync_keys[lo:hi], pose_t_ns[lo:hi], T_world_aeva[lo:hi]
-        pose_ts_us = ns_to_us(pose_t_ns)
-        aeva_ts_by_sync_key: Dict[int, int] = {int(k): int(t) for k, t in zip(sync_keys, pose_ts_us)}
 
-        T_aeva_rig = tf.transform(RIG_FRAME, AEVA_REFERENCE_FRAME)  # rig -> aeva
-        T_world_rig_scene = T_world_aeva @ T_aeva_rig
-        pose_timestamps_us = pose_ts_us
-        seq_start_us = int(pose_ts_us[0]) - SEQUENCE_INTERVAL_MARGIN_US
-        seq_end_us = int(pose_ts_us[-1]) + SEQUENCE_INTERVAL_MARGIN_US
+    def _check_ego_labels(self, sequence_id: str, shares: Mapping[str, float], stage: str) -> None:
+        """M4: with a v2 sensor set, ego_cab and ego_trailer must each cover min_ego_label_share of the instants"""
+        if self.min_ego_label_share is None:
+            return
+        low = {
+            cls: shares.get(cls, 0.0) for cls in sorted(EGO_CLASSES) if shares.get(cls, 0.0) < self.min_ego_label_share
+        }
+        if low:
+            raise SceneSkipped(
+                sequence_id,
+                "ego_labels_incomplete",
+                threshold=self.min_ego_label_share,
+                details={f"{cls}_share": shares.get(cls, 0.0) for cls in sorted(EGO_CLASSES)},
+                stage=stage,
+            )
 
-        # --- Boxes and the labelled run ----------------------------------------------------------
-        box_frames = self._read_box_frames(archive, aeva_ts_by_sync_key)
-        label_window: Optional[Dict[str, Any]] = None
-        if self.trim_to_labels:
-            run = longest_label_run([ts for ts, boxes in box_frames if boxes])
-            if run is None or not run.reaches(self.min_labelled_seconds):
-                labelled_s = run.duration_us / 1e6 if run is not None else 0.0
-                raise ValueError(
-                    f"{sequence_id}: longest run of labelled samples is {labelled_s:.2f} s, shorter than "
-                    f"{self.min_labelled_seconds} s; scene not converted"
-                )
-            margin_before_us = int(LABEL_MARGIN_PERIODS * run.period_us)
-            margin_after_us = max(margin_before_us, LABEL_MARGIN_AFTER_MIN_US)
-            label_window = label_window_meta(
-                run,
-                seq_start_us,
-                seq_end_us,
-                max_label_gap_us=int(1.5 * run.period_us),
-                min_labelled_s=self.min_labelled_seconds,
-                policy="longest_run",
-                margin_before_us=margin_before_us,
-                margin_after_us=margin_after_us,
+    def _rig_origin(self, sequence_id: str, plan: ScenePlan) -> RigOrigin:
+        """COM-R7: the road below ``base_link`` (axle height from ``rig_origin.json``), or the source frame"""
+        if self.rig_origin_mode == "source":
+            return RigOrigin.identity(source_frame="truckdrive:velodyne", definition="TruckDrive velodyne frame")
+        if self.rig_origin_offset is not None:
+            return RigOrigin.from_offset(
+                tuple(float(v) for v in self.rig_origin_offset),
+                source_frame="truckdrive:velodyne",
+                definition="explicit offset in the velodyne frame (--rig-origin-offset-m)",
+                method="explicit",
             )
-            seq_start_us, seq_end_us = run.first_us - margin_before_us, run.last_us + margin_after_us
-            T_world_rig_scene, pose_timestamps_us = restrict_pose_timeline(
-                T_world_rig_scene, pose_ts_us, seq_start_us, seq_end_us
-            )
-            self.logger.info(
-                f"Labelled run: {run.instants} instants at {1e6 / max(run.period_us, 1):.1f} Hz, "
-                f"{run.duration_us / 1e6:.2f} s of {(label_window['source_interval_us'][1] - label_window['source_interval_us'][0]) / 1e6:.2f} s"
-            )
-        interval = HalfClosedInterval.from_start_end(seq_start_us, seq_end_us)
+        config, sha256 = read_rig_origin_config(RIG_ORIGIN_JSON)
+        try:
+            return rig_origin_for_scene(plan.tf, plan.batch, config, sha256)
+        except KeyError as e:
+            raise SceneSkipped(sequence_id, "no_base_link", details=str(e)) from e
 
-        T_world_world_global = T_world_rig_scene[0].copy()
-        T_rig_world = (se3_inverse(T_world_world_global) @ T_world_rig_scene).astype(np.float32)
+    def _invalid_masks(self, archive: SceneArchive, plan: ScenePlan, sensors: SceneSensors) -> Dict[str, Any]:
+        """Per camera: the ``invalid`` mask image and its share, from ``mask_frames`` evenly spaced frames"""
+        out: Dict[str, Any] = {}
+        for camera_id, name in sensors.camera_names.items():
+            members = archive.members("camera", f"{CAMERA_DIR}/{name}/images/", ".jpg")
+            ts = ns_to_us([m[0] for m in members]).astype(np.int64) if members else np.zeros(0, np.int64)
+            frames, _ = camera_frames_in_interval(ts, plan.interval)
+            if not frames:
+                continue
+            picked = np.unique(np.linspace(0, len(frames) - 1, min(self.mask_frames, len(frames))).round().astype(int))
+            stack = []
+            for k in picked.tolist():
+                idx = frames[k][0]
+                image = Image.open(_bytes_io(archive.read("camera", members[idx][2])))
+                stack.append(np.asarray(image.convert("RGB")).max(axis=2))
+            mask = black_border_mask(np.stack(stack), self.mask_black_max, self.mask_dilate_px)
+            share = float(mask.mean())
+            band = MASK_EXPECTED_SHARE.get(camera_kind(name)) if name.endswith(("wide", "medium", "narrow")) else None
+            in_band = band is None or band[0] <= share <= band[1]
+            if not in_band:
+                self.logger.warning(f"{camera_id}: invalid-pixel share {share:.4f} outside {band}")
+            out[camera_id] = {"image": mask_image(mask), "share": share, "in_band": in_band}
+        return out
+
+    def _write_scene(
+        self,
+        output_dir: UPath,
+        sequence_id: str,
+        archive: SceneArchive,
+        plan: ScenePlan,
+        sensors: SceneSensors,
+        rig_origin: RigOrigin,
+        masks: Dict[str, Any],
+    ) -> None:
+        tf, interval = plan.tf, plan.interval
+        sel = sensors.selection
+        T_world_world_global = plan.T_world_rig_scene[0].copy()
+        T_rig_world = (se3_inverse(T_world_world_global) @ plan.T_world_rig_scene).astype(np.float32)
         T_rig_world, pose_timestamps_us = extend_pose_timeline(
-            T_rig_world, pose_timestamps_us, seq_start_us, interval.end
+            T_rig_world, plan.pose_timestamps_us, int(interval.start), interval.end
         )
 
-        # --- Sensors present in this scene -------------------------------------------------
-        calibrations_zip = archive.zip("calibrations")
-        calibration_files = set(calibrations_zip.namelist()) if calibrations_zip is not None else set()
-        camera_names = [
-            name
-            for name in archive.subfolders("camera", f"{CAMERA_DIR}/")
-            if f"camera_leopard_{name}" in tf and f"calib_camera_leopard_{name}.json" in calibration_files
-        ]
-        camera_ids = self.get_active_camera_ids([ncore_sensor_id(f"camera_leopard_{n}") for n in camera_names])
+        camera_ids = list(sel.cameras)
+        aeva_ids = list(sel.aeva)
+        ouster_ids = list(sensors.ouster)
+        radar_ids = list(sensors.radars)
 
-        aeva_ids = [ncore_sensor_id(f) for f in AEVA_SENSOR_FRAMES.values() if f in tf]
-        ouster_names = [n for n in archive.subfolders("lidar", f"{OUSTER_DIR}/") if f"lidar_ouster_{n}" in tf]
-        ouster_ids = [ncore_sensor_id(f"lidar_ouster_{n}") for n in ouster_names]
-        lidar_ids = self.get_active_lidar_ids(aeva_ids + ouster_ids)
+        # cuboids first: their metadata (ego tracks, template dims) belongs to the sequence meta
+        observations, cuboid_meta = self._cuboid_observations(plan, T_rig_world, pose_timestamps_us)
 
-        radar_ids_all = (
-            [ncore_sensor_id(f) for f in RADAR_SENSOR_FRAMES.values() if f in tf] if archive.zip("radar") else []
-        )
-        radar_ids = self.get_active_radar_ids(radar_ids_all)
+        meta: Dict[str, Any] = {
+            "source_dataset": "truckdrive",
+            "truckdrive_scene": sequence_id,
+            "truckdrive_batch": plan.batch,
+            "time_offset_us": TIME_OFFSET_US,  # timestamps_us = scene-relative ns / 1000 + time_offset_us
+            "world_global": "truckdrive:scene_world",
+            "truckdrive_sensor_set": self.sensor_set,
+            "truckdrive_dropped_sensors": list(sel.dropped),
+            "box_time_lag_us": plan.box_time_lag_us,
+            "box_time_lag_source": plan.box_lag_source,
+            **cuboid_meta,
+            **({"label_window": plan.label_window} if plan.label_window is not None else {}),
+            **sequence_meta_extras(provenance=self.provenance, rig_origin=rig_origin, static_classes=STATIC_CLASSES),
+        }
+        if self.sensor_set != "all":
+            meta.update(
+                {
+                    "truckdrive_min_sensor_coverage": self.min_sensor_coverage,
+                    "truckdrive_camera_coverage": {c: sel.coverage[c].value for c in camera_ids},
+                    "truckdrive_aeva_expected_frames": sensors.aeva_expected,
+                    "truckdrive_aeva_period_us": sensors.aeva_period_us,
+                    "truckdrive_camera_period_us": sensors.camera_period_us,
+                }
+            )
+        if self.invalid_masks:
+            meta["invalid_masks"] = {
+                "name": MASK_NAME_INVALID,
+                "black_max": self.mask_black_max,
+                "frames": self.mask_frames,
+                "dilate_px": self.mask_dilate_px,
+                "shares": {c: round(m["share"], 5) for c, m in masks.items()},
+                "out_of_band": sorted(c for c, m in masks.items() if not m["in_band"]),
+            }
 
-        # --- Writers ---------------------------------------------------------------------
         component_groups = ComponentGroupAssignments.create(
             camera_ids=camera_ids,
-            lidar_ids=lidar_ids,
+            lidar_ids=aeva_ids + ouster_ids,
             radar_ids=radar_ids,
             point_clouds_ids=[],
             camera_labels_ids=[],
             profile=self.component_group_profile,
         )
         store_writer = SequenceComponentGroupsWriter(
-            output_dir_path=self.output_dir / sequence_id,
+            output_dir_path=output_dir,
             store_base_name=sequence_id,
             sequence_id=sequence_id,
             sequence_timestamp_interval_us=interval,
             store_type=self.store_type,
             zarr_format=self.zarr_format,
-            generic_meta_data={
-                "source_dataset": "truckdrive",
-                "truckdrive_scene": sequence_id,
-                "truckdrive_batch": int(sequence_id.split("_")[1]),
-                "time_offset_us": TIME_OFFSET_US,  # timestamps_us = scene-relative ns / 1000 + time_offset_us
-                "world_global": "truckdrive:scene_world",
-                **({"label_window": label_window} if label_window is not None else {}),
-            },
+            generic_meta_data=meta,
         )
         poses_writer = store_writer.register_component_writer(
-            PosesComponent.Writer,
-            component_instance_name="default",
-            group_name=component_groups.poses_component_group,
-            generic_meta_data={
+            RigOriginPosesWriter,
+            "default",
+            component_groups.poses_component_group,
+            {
                 "calibration_type": "truckdrive:calib_tf_tree_full",
                 "egomotion_type": "truckdrive:gt_trajectory",
+                "rig_frame": "truckdrive:velodyne",
+                "rig_frame_note": RIG_FRAME_NOTE,
             },
+            rig_origin=rig_origin,
         )
         intrinsics_writer = store_writer.register_component_writer(
             IntrinsicsComponent.Writer,
@@ -380,7 +967,6 @@ class TruckDriveConverter4(FileBasedDataConverter):
             pose=T_world_world_global,
         )
 
-        # --- Sensors ---------------------------------------------------------------------
         self._decode_cameras(
             archive,
             tf,
@@ -389,39 +975,93 @@ class TruckDriveConverter4(FileBasedDataConverter):
             intrinsics_writer,
             masks_writer,
             component_groups,
-            camera_ids,
+            sensors,
+            masks,
             interval,
         )
-
-        aeva_active = [i for i in aeva_ids if i in lidar_ids]
-        if aeva_active:
+        if aeva_ids:
             self._decode_aeva(
                 archive,
                 tf,
                 store_writer,
                 poses_writer,
                 component_groups,
-                aeva_active,
+                aeva_ids,
+                sensors,
                 T_rig_world,
                 pose_timestamps_us,
                 interval,
             )
-
-        for name, ouster_id in zip(ouster_names, ouster_ids):
-            if ouster_id in lidar_ids:
-                self._decode_ouster(
-                    archive, tf, store_writer, poses_writer, component_groups, name, ouster_id, interval
-                )
-
+        for ouster_id, name in sensors.ouster.items():
+            self._decode_ouster(
+                archive, tf, store_writer, poses_writer, component_groups, name, ouster_id, interval, plan.batch,
+                sensors.ouster_expected,
+            )  # fmt: skip
         if radar_ids:
             self._decode_radars(archive, tf, store_writer, poses_writer, component_groups, radar_ids, interval)
 
-        self._decode_cuboids(box_frames, store_writer, component_groups, interval, T_rig_world, pose_timestamps_us)
+        if observations:
+            store_writer.register_component_writer(
+                CuboidsComponent.Writer,
+                "default",
+                component_groups.cuboid_track_observations_component_group,
+            ).store_observations(rig_origin.cuboid_observations(observations))
+            self.logger.info(f"Stored {len(observations)} cuboid observations")
 
-        # --- Finalize --------------------------------------------------------------------
         ncore_4_paths = store_writer.finalize()
-        if self.store_sequence_meta:
-            write_sequence_meta(ncore_4_paths, self.output_dir / sequence_id, self.logger)
+        write_sequence_meta(ncore_4_paths, output_dir, self.logger)
+
+    def _post_check(self, meta_path: UPath, sensors: SceneSensors) -> SensorSelection:
+        """The written clip holds exactly the selected sensors, each covering the threshold; returns the selection
+        with the measured coverage. Raises ``SceneSkipped`` (stage ``post_check``)."""
+        reader = SequenceComponentGroupsReader([meta_path])
+        cameras = reader.open_component_readers(CameraSensorComponent.Reader)
+        lidars = reader.open_component_readers(LidarSensorComponent.Reader)
+        radars = reader.open_component_readers(RadarSensorComponent.Reader)
+        sel = sensors.selection
+        written = set(cameras) | set(lidars) | set(radars)
+        coverage = dict(sel.coverage)
+        for camera_id in sel.cameras:
+            c = coverage.get(camera_id)
+            count = cameras[camera_id].frames_count if camera_id in cameras else 0
+            coverage[camera_id] = SensorCoverage(
+                camera_id, count, c.expected if c else 0, c.period_us if c else 0, "" if count else "no_images"
+            )
+        for unit in sel.aeva:
+            count = lidars[unit].frames_count if unit in lidars else 0
+            coverage[unit] = SensorCoverage(
+                unit, count, sensors.aeva_expected, sensors.aeva_period_us, "" if count else "no_returns"
+            )
+        for unit in sel.ouster:  # full sweeps written (the >= 20 ms span rule) at the 100 ms period
+            count = lidars[unit].frames_count if unit in lidars else 0
+            coverage[unit] = SensorCoverage(
+                unit, count, sensors.ouster_expected, OUSTER_SWEEP_PERIOD_US, "" if count else "no_sweeps"
+            )
+        measured = SensorSelection(sel.sensors, sel.cameras, sel.aeva, sel.dropped, coverage, sel.threshold, sel.ouster)
+        if self.sensor_set == "all":
+            return measured
+        if not measured.complete:
+            raise SceneSkipped(
+                meta_path.parent.name,
+                "sensor_coverage",
+                coverage=coverage,
+                threshold=self.min_sensor_coverage,
+                stage="post_check",
+            )
+        if written != set(sel.sensors):  # a bug guard: every selected sensor covers the clip
+            raise SceneSkipped(
+                meta_path.parent.name,
+                "sensor_set_mismatch",
+                details={"written": sorted(written), "expected": list(sel.sensors)},
+                stage="post_check",
+            )
+        ego_tracks = cast(Dict[str, Any], dict(reader.generic_meta_data).get("ego_tracks") or {})
+        self._check_ego_labels(
+            meta_path.parent.name,
+            {cls: float((ego_tracks.get(cls) or {}).get("instants_covered", 0.0)) for cls in EGO_CLASSES},
+            "post_check",
+        )
+        return measured
 
     # -------------------------------------------------------------------------
     # Helpers
@@ -447,31 +1087,21 @@ class TruckDriveConverter4(FileBasedDataConverter):
         intrinsics_writer: IntrinsicsComponent.Writer,
         masks_writer: MasksComponent.Writer,
         component_groups: ComponentGroupAssignments,
-        camera_ids: List[str],
+        sensors: SceneSensors,
+        masks: Dict[str, Any],
         interval: HalfClosedInterval,
     ) -> None:
-        """Undistorted rolling-shutter pinhole cameras with TF extrinsics.
+        """Undistorted rolling-shutter pinhole cameras with TF extrinsics and the ``invalid`` mask.
 
         A camera without frames in the sequence interval is left out entirely (no pose, intrinsics or component).
         """
-        for camera_id in camera_ids:
-            name = camera_id[len("camera_") :]
+        for camera_id, name in sensors.camera_names.items():
             frame = f"camera_leopard_{name}"
-
             members = archive.members("camera", f"{CAMERA_DIR}/{name}/images/", ".jpg")
-            ts_us = ns_to_us([m[0] for m in members]) if members else np.zeros(0, dtype=np.uint64)
-            frames: List[Tuple[int, Tuple[int, int]]] = []
-            last: Optional[Tuple[int, int]] = None
-            skipped = 0
-            for idx in unique_increasing(ts_us).tolist():
-                frame_ts = (int(ts_us[idx]), int(ts_us[idx]) + CAMERA_READOUT_US)
-                if not self._frame_ok(frame_ts, last, interval):
-                    skipped += 1
-                    continue
-                frames.append((idx, frame_ts))
-                last = frame_ts
-            if skipped:
-                self.logger.warning(f"{camera_id}: skipped {skipped} frames outside the trajectory coverage")
+            ts_us = ns_to_us([m[0] for m in members]).astype(np.int64) if members else np.zeros(0, dtype=np.int64)
+            frames, accounting = camera_frames_in_interval(ts_us, interval)
+            if accounting.dropped.get("non_increasing_timestamp") or accounting.dropped.get("repeated_timestamp"):
+                self.logger.warning(f"{camera_id}: frame drops {accounting.dropped}")
             if not frames:
                 self.logger.warning(f"{camera_id}: no frames in the sequence interval, camera left out")
                 continue
@@ -491,7 +1121,10 @@ class TruckDriveConverter4(FileBasedDataConverter):
                     focal_length=np.array([K[0, 0], K[1, 1]], dtype=np.float32),
                 ),
             )
-            masks_writer.store_camera_masks(camera_id=camera_id, mask_images={})
+            mask = masks.get(camera_id)
+            masks_writer.store_camera_masks(
+                camera_id=camera_id, mask_images={MASK_NAME_INVALID: mask["image"]} if mask else {}
+            )
 
             camera_writer = store_writer.register_component_writer(
                 CameraSensorComponent.Writer,
@@ -512,6 +1145,12 @@ class TruckDriveConverter4(FileBasedDataConverter):
                     generic_data={},
                     generic_meta_data={"sync_key": sync_key},
                 )
+            meta: Dict[str, Any] = {"frame_accounting": accounting.to_meta()}
+            coverage = sensors.selection.coverage.get(camera_id)
+            if coverage is not None and self.sensor_set != "all":
+                written = SensorCoverage(camera_id, len(frames), coverage.expected, coverage.period_us)
+                meta["coverage"] = written.to_meta(self.min_sensor_coverage)
+            camera_writer.set_generic_data({}, meta_data=meta)
 
     # -------------------------------------------------------------------------
     # Aeva
@@ -525,12 +1164,14 @@ class TruckDriveConverter4(FileBasedDataConverter):
         poses_writer: PosesComponent.Writer,
         component_groups: ComponentGroupAssignments,
         aeva_ids: List[str],
+        sensors: SceneSensors,
         T_rig_world: np.ndarray,
         pose_timestamps_us: np.ndarray,
         interval: HalfClosedInterval,
     ) -> None:
         """Split the joint Aeva cloud per unit into its own frame; snapshot or decompensate the timing."""
         sensor_id_of = {ncore_sensor_id(frame): sid for sid, frame in AEVA_SENSOR_FRAMES.items()}
+        aeva_ids = [u for u in aeva_ids if u in tf]
         T_unit_from_ref: Dict[str, np.ndarray] = {}
         compensators: Dict[str, MotionCompensator] = {}
         for lidar_id in aeva_ids:
@@ -544,20 +1185,24 @@ class TruckDriveConverter4(FileBasedDataConverter):
                 T_rig_worlds_timestamps_us=pose_timestamps_us,
             )
         writers: Dict[str, LidarSensorComponent.Writer] = {}
+        stored: Counter = Counter()
         last: Dict[str, Tuple[int, int]] = {}
         meta = {
             "sensor_model": "Aeva Aeries II (FMCW)",
-            "per_point_time": "unknown" if self.aeva_time_mode == "snapshot" else "assumed",
+            "per_point_time": AEVA_PER_POINT_TIME[self.aeva_time_mode],
             "aeva_time_mode": self.aeva_time_mode,
             "aeva_time_shift_us": self.aeva_time_shift_us,
+            "aeva_snapshot_verification": AEVA_SNAPSHOT_VERIFICATION,
             "intensity": "log1p(reflectivity) / log1p(1e4), clipped",
         }
 
         members = archive.members("lidar", f"{AEVA_DIR}/", ".bin")
+        in_interval = 0
         for t_ns, sync_key, member in tqdm.tqdm(members, desc="Process aeva"):
             ts_us = int(ns_to_us(t_ns))
             if ts_us not in interval:
                 continue
+            in_interval += 1
             cloud = read_points(archive.read("lidar", member), AEVA_N_COLUMNS, np.float64)
             sensor_column = cloud[:, AEVA_COL["sensor_id"]].astype(np.int64)
             for lidar_id in aeva_ids:
@@ -609,6 +1254,7 @@ class TruckDriveConverter4(FileBasedDataConverter):
                         group_name=component_groups.lidar_component_groups.get(lidar_id),
                         generic_meta_data=meta,
                     )
+                stored[lidar_id] += 1
                 writers[lidar_id].store_frame(
                     direction=direction,
                     timestamp_us=point_ts[keep],
@@ -620,6 +1266,16 @@ class TruckDriveConverter4(FileBasedDataConverter):
                     generic_meta_data={"sync_key": sync_key},
                 )
                 last[lidar_id] = frame_ts
+        for lidar_id, writer in writers.items():
+            kept = int(stored[lidar_id])
+            accounting = FrameAccounting(source_frames=in_interval, kept=kept)
+            accounting.drop("missing_file", in_interval - kept)  # joint frames without a return of this unit
+            extra: Dict[str, Any] = {"frame_accounting": accounting.to_meta()}
+            if self.sensor_set != "all":
+                extra["coverage"] = SensorCoverage(
+                    lidar_id, kept, sensors.aeva_expected, sensors.aeva_period_us
+                ).to_meta(self.min_sensor_coverage)
+            writer.set_generic_data({}, meta_data=extra)
 
     # -------------------------------------------------------------------------
     # Ouster
@@ -635,12 +1291,20 @@ class TruckDriveConverter4(FileBasedDataConverter):
         name: str,
         lidar_id: str,
         interval: HalfClosedInterval,
+        batch: int,
+        expected: int = 0,
     ) -> None:
-        """Raw Ouster sweeps (per-point time = file ts + rel_time); 3 ms packets are skipped."""
+        """Raw Ouster sweeps (per-point time = file ts + rel_time, plus the unit's OUSTER_TIME_SHIFT_US if any); 3 ms
+        packets are skipped."""
         members = archive.members("lidar", f"{OUSTER_DIR}/{name}/points/", ".bin")
+        shift_us = ouster_time_shift_us(lidar_id, batch)
+        per_point_time = "measured: file timestamp + rel_time" + (
+            f" {shift_us:+d} us (time base shift, truckdrive-timing-check --mode ouster)" if shift_us else ""
+        )
         writer: Optional[LidarSensorComponent.Writer] = None
         last: Optional[Tuple[int, int]] = None
         packets = 0
+        writer_frames = 0
         for t_ns, sync_key, member in tqdm.tqdm(members, desc=f"Process {lidar_id}"):
             pts = read_points(archive.read("lidar", member), OUSTER_N_COLUMNS, np.float32)
             if len(pts) == 0:
@@ -652,7 +1316,7 @@ class TruckDriveConverter4(FileBasedDataConverter):
             direction, distance_m, keep = points_to_rays(pts[:, :3].astype(np.float64), OUSTER_MIN_RANGE_M)
             if not keep.any():
                 continue
-            point_ts = ns_to_us(t_ns + rel_ns[keep])
+            point_ts = ns_to_us(t_ns + rel_ns[keep] + 1000 * shift_us)
             frame_ts = (int(point_ts.min()), int(point_ts.max()))
             if not self._frame_ok(frame_ts, last, interval):
                 continue
@@ -668,6 +1332,8 @@ class TruckDriveConverter4(FileBasedDataConverter):
                     group_name=component_groups.lidar_component_groups.get(lidar_id),
                     generic_meta_data={
                         "sensor_model": "Ouster OS1-128" if "forward" in name else "Ouster OS0-128",
+                        "per_point_time": per_point_time,
+                        "time_shift_us": shift_us,
                         "intensity": "reflectivity / 255",
                     },
                 )
@@ -688,8 +1354,20 @@ class TruckDriveConverter4(FileBasedDataConverter):
                 generic_meta_data={"sync_key": sync_key},
             )
             last = frame_ts
+            writer_frames += 1
         if packets:
             self.logger.info(f"{lidar_id}: skipped {packets} packet-mode files (not full sweeps)")
+        if writer is not None and self.sensor_set != "all":
+            written = writer_frames
+            writer.set_generic_data(
+                {},
+                meta_data={
+                    "coverage": SensorCoverage(lidar_id, written, expected, OUSTER_SWEEP_PERIOD_US).to_meta(
+                        self.min_sensor_coverage
+                    ),
+                    "packets_skipped": packets,
+                },
+            )
 
     # -------------------------------------------------------------------------
     # Radar
@@ -768,67 +1446,28 @@ class TruckDriveConverter4(FileBasedDataConverter):
     # Cuboids
     # -------------------------------------------------------------------------
 
-    def _read_box_frames(
-        self, archive: SceneArchive, aeva_ts_by_sync_key: Dict[int, int]
-    ) -> List[Tuple[int, List[Tuple[Dict, str, np.ndarray]]]]:
-        """``(box time, kept boxes)`` per annotation file of a sync key with a trajectory pose, in time order.
-
-        Boxes are in the rig (``velodyne``) frame at the Aeva timestamp of their sync key minus the scene's box time
-        lag (``box_time_lag_us``: 27.9 ms, or the median annotation file-name lag where those lags are irregular, as
-        in batch 1). Kept boxes: a mapped (not DontCare / ego) class and valid 3D. Annotations of sync keys without a
-        trajectory pose are skipped.
-        """
-        frames: List[Tuple[int, List[Tuple[Dict, str, np.ndarray]]]] = []
-        members = archive.members("annotations", f"{BBOX_DIR}/", ".json")
-        posed = [m for m in members if m[1] in aeva_ts_by_sync_key]
-        missing_pose = len(members) - len(posed)
-        file_lags_us = [aeva_ts_by_sync_key[k] - int(ns_to_us(t)) for t, k, _ in posed]
-        lag_us = box_time_lag_us(file_lags_us)
-        if posed:
-            self.logger.info(
-                f"Boxes at the Aeva timestamp - {lag_us} us (annotation file-name lags "
-                f"{np.percentile(file_lags_us, 5):.0f}..{np.percentile(file_lags_us, 95):.0f} us)"
-            )
-        for _, sync_key, member in posed:
-            ts_us = aeva_ts_by_sync_key[sync_key] - lag_us
-            raw: Any = archive.read_json("annotations", member)
-            if isinstance(raw, dict):
-                raw = list(raw.values())
-            objects = cast(List[Dict[str, Any]], [o for o in raw if isinstance(o, dict)])
-            boxes = []
-            for obj in objects:
-                class_id = map_class(str(obj.get("class-id", "")), self.class_taxonomy, self.keep_ego_vehicle)
-                bbox = box_to_bbox3_array(obj) if class_id is not None else None
-                if class_id is not None and bbox is not None:
-                    boxes.append((obj, class_id, bbox))
-            frames.append((ts_us, boxes))
-        if missing_pose:
-            self.logger.warning(f"Skipped {missing_pose} annotation files without a trajectory pose")
-        return sorted(frames, key=lambda f: f[0])
-
-    def _decode_cuboids(
-        self,
-        box_frames: List[Tuple[int, List[Tuple[Dict, str, np.ndarray]]]],
-        store_writer: SequenceComponentGroupsWriter,
-        component_groups: ComponentGroupAssignments,
-        interval: HalfClosedInterval,
-        T_rig_world: np.ndarray,
-        pose_timestamps_us: np.ndarray,
-    ) -> None:
-        """Store the boxes of the annotation files inside the sequence interval (see ``_read_box_frames``)."""
-        frames = [(ts_us, boxes) for ts_us, boxes in box_frames if ts_us in interval]
-        outside = sum(len(boxes) for ts_us, boxes in box_frames if ts_us not in interval)
+    def _cuboid_observations(
+        self, plan: ScenePlan, T_rig_world: np.ndarray, pose_timestamps_us: np.ndarray
+    ) -> Tuple[List[CuboidTrackObservation], Dict[str, Any]]:
+        """Observations of the annotation files inside the interval (``velodyne`` frame) and the sequence meta keys
+        about them (``ego_track_classes``, ``ego_tracks``, ``template_dims``)."""
+        interval = plan.interval
+        frames = [(ts_us, boxes) for ts_us, boxes in plan.box_frames if ts_us in interval]
+        outside = sum(len(boxes) for ts_us, boxes in plan.box_frames if ts_us not in interval)
         if outside:
             # expected when the scene is trimmed to its labelled run
             log = self.logger.info if self.trim_to_labels else self.logger.warning
             log(f"Skipped {outside} boxes outside the sequence time range")
+        frames, ego_dropped = dedupe_ego_boxes(frames)
+        non_ego = [(ts, [b for b in boxes if b[1] not in EGO_CLASSES]) for ts, boxes in frames]
+        use_id_as_track = self._id_is_stable_track(non_ego, T_rig_world, pose_timestamps_us)
 
-        use_id_as_track = self._id_is_stable_track(frames, T_rig_world, pose_timestamps_us)
-
-        observations: List[CuboidTrackObservation] = []
+        rows: List[Tuple[str, str, int, np.ndarray, str]] = []  # (track id, class id, ts, bbox, raw class)
         for ts_us, boxes in frames:
             for obj, class_id, bbox in boxes:
-                if obj.get("Tracking_ID") is not None:
+                if class_id in EGO_CLASSES:
+                    track_id = class_id
+                elif obj.get("Tracking_ID") is not None:
                     # Tracking_ID is numbered per raw class (the ``id`` field reads "<class-id>:<Tracking_ID>"),
                     # so it must be qualified by the class to identify one object
                     track_id = f"{obj.get('class-id')}:{obj['Tracking_ID']}"
@@ -836,27 +1475,55 @@ class TruckDriveConverter4(FileBasedDataConverter):
                     track_id = str(obj.get("id"))
                 else:
                     track_id = f"{ts_us}:{obj.get('id')}"
-                observations.append(
-                    CuboidTrackObservation(
-                        track_id=track_id,
-                        class_id=class_id,
-                        timestamp_us=ts_us,
-                        reference_frame_id="rig",
-                        reference_frame_timestamp_us=ts_us,
-                        bbox3=BBox3.from_array(bbox),
-                        source=LabelSource.EXTERNAL,
-                    )
-                )
+                rows.append((track_id, class_id, ts_us, bbox, str(obj.get("class-id", ""))))
 
-        if observations:
-            store_writer.register_component_writer(
-                CuboidsComponent.Writer,
-                "default",
-                component_groups.cuboid_track_observations_component_group,
-            ).store_observations(observations)
-            self.logger.info(f"Stored {len(observations)} cuboid observations")
-        else:
-            self.logger.info("No cuboid annotations found")
+        # whole vehicle tracks with mostly template-sized boxes become unknown_vehicle
+        reclassified: List[str] = []
+        table = load_template_dims(self.template_dims_path)
+        if self.template_dims_policy == "unknown_vehicle" and table:
+            per_track: Dict[str, List[bool]] = defaultdict(list)
+            for track_id, class_id, _, bbox, raw_class in rows:
+                # coarse class "vehicle" (6) in either taxonomy; never the ego classes
+                if class_id not in EGO_CLASSES and LABEL_MAPPING.get(raw_class) == VEHICLE_COARSE_ID:
+                    per_track[track_id].append(matches_template(raw_class, bbox[3:6].tolist(), table))
+            reclassified = sorted(t for t, flags in per_track.items() if np.mean(flags) >= 0.5)
+            rows = [(t, UNKNOWN_VEHICLE_CLASS if t in reclassified else c, ts, b, r) for t, c, ts, b, r in rows]
+
+        observations = [
+            CuboidTrackObservation(
+                track_id=track_id,
+                class_id=class_id,
+                timestamp_us=ts_us,
+                reference_frame_id="rig",
+                reference_frame_timestamp_us=ts_us,
+                bbox3=BBox3.from_array(bbox),
+                source=LabelSource.EXTERNAL,
+            )
+            for track_id, class_id, ts_us, bbox, _ in rows
+        ]
+        meta: Dict[str, Any] = {
+            "template_dims": {
+                "policy": self.template_dims_policy,
+                "table_rows": sum(len(v) for v in table.values()),
+                "table_sha256": hashlib.sha256(self.template_dims_path.read_bytes()).hexdigest()
+                if self.template_dims_path.exists()
+                else None,
+                "reclassified_tracks": len(reclassified),
+            }
+        }
+        if self.keep_ego_vehicle:
+            instants = {ts for ts, boxes in non_ego if boxes}
+            ego_tracks: Dict[str, Any] = {}
+            for ego in sorted(EGO_CLASSES):
+                ts_ego = {ts for track_id, _, ts, _, _ in rows if track_id == ego}
+                ego_tracks[ego] = {
+                    "observations": len(ts_ego),
+                    "instants_covered": round(len(ts_ego & instants) / len(instants), 4) if instants else 0.0,
+                    "duplicates_dropped": int(ego_dropped.get(ego, 0)),
+                }
+            meta["ego_track_classes"] = sorted(EGO_CLASSES)
+            meta["ego_tracks"] = ego_tracks
+        return observations, meta
 
     def _id_is_stable_track(
         self,
@@ -891,6 +1558,17 @@ class TruckDriveConverter4(FileBasedDataConverter):
             f"(median implied speed {np.median(speeds) if speeds else float('nan'):.1f} m/s)"
         )
         return stable
+
+
+def _remove_tree(path: UPath) -> None:
+    if path.exists():
+        shutil.rmtree(str(path))
+
+
+def _bytes_io(data: bytes):
+    import io
+
+    return io.BytesIO(data)
 
 
 # -----------------------------------------------------------------------------
@@ -973,15 +1651,15 @@ class TruckDriveConverter4(FileBasedDataConverter):
     type=float,
     default=POSE_MAX_RESIDUAL_M,
     show_default=True,
-    help="Trim end trajectory poses farther than this off the smooth trajectory; refuse scenes with such poses inside",
+    help="Trim end trajectory poses farther than this off the smooth trajectory; skip scenes with such poses inside",
 )
 @click.option(
     "trim_to_labels",
     "--trim-to-labels/--no-trim-to-labels",
     default=True,
     show_default=True,
-    help="Convert only the longest run of consecutive labelled samples (shorter runs than "
-    "--min-labelled-seconds are refused), so the converted sequence is labelled throughout",
+    help="Convert only the longest run of consecutive labelled samples (scenes with shorter runs than "
+    "--min-labelled-seconds are skipped), so the converted sequence is labelled throughout",
 )
 @click.option(
     "--min-labelled-seconds",
@@ -990,6 +1668,47 @@ class TruckDriveConverter4(FileBasedDataConverter):
     show_default=True,
     help="Minimum duration of the labelled run with --trim-to-labels",
 )
+@click.option(
+    "--sensor-set",
+    type=click.Choice(["all", "cams11_aeva7", "cams11_aeva7_ouster3"]),
+    default="all",
+    show_default=True,
+    help="'all': every sensor found; 'cams11_aeva7': exactly the 11 cameras + 7 Aeva units, scenes where each "
+    "covers --min-sensor-coverage of the clip (others are skipped and recorded)",
+)
+@click.option(
+    "--min-sensor-coverage",
+    type=click.FloatRange(0.0, 1.0),
+    default=DEFAULT_MIN_SENSOR_COVERAGE,
+    show_default=True,
+    help="Coverage each sensor of the set must reach (frames written / frames expected at its period)",
+)
+@click.option(
+    "invalid_masks",
+    "--invalid-masks/--no-invalid-masks",
+    default=True,
+    help="Store the black border caps of each camera as the mask 'invalid' (255 = no image content)",
+)
+@click.option("--mask-frames", type=int, default=MASK_FRAMES, show_default=True, help="Frames sampled per camera")
+@click.option("--mask-black-max", type=int, default=MASK_BLACK_MAX, show_default=True, help="Black threshold")
+@click.option("--mask-dilate-px", type=int, default=MASK_DILATE_PX, show_default=True, help="Mask dilation [px]")
+@click.option(
+    "--template-dims-policy",
+    type=click.Choice(["keep", "unknown_vehicle"]),
+    default="unknown_vehicle",
+    show_default=True,
+    help="Vehicle tracks with mostly template-sized boxes (template_dims.tsv): keep or reclassify",
+)
+@click.option("--template-dims-table", type=str, default=None, help="Template dims TSV (default: vendored)")
+@click.option(
+    "--min-ego-label-share",
+    type=float,
+    default=None,
+    help=f"With a v2 sensor set: share of the label instants ego_cab and ego_trailer must each be labelled at "
+    f"(default {MIN_EGO_LABEL_SHARE}); scenes below are skipped (ego_labels_incomplete)",
+)
+@click.option("overwrite", "--overwrite/--no-overwrite", default=False, help="Replace an existing converted scene")
+@public_converter_options
 @click.pass_context
 def truckdrive_v4(ctx, sequence_ids, **kwargs):
     """TruckDrive conversion (V4 format)"""

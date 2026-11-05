@@ -16,7 +16,12 @@
 """TruckDrive converter CLI entry point."""
 
 from tools.data_converter.cli import cli
+from tools.data_converter.truckdrive.checks import truckdrive_timing_check  # noqa: F401 -- registers CLI command
 from tools.data_converter.truckdrive.converter import truckdrive_v4  # noqa: F401 -- registers CLI command
+from tools.data_converter.truckdrive.inventory import (  # noqa: F401 -- register CLI commands
+    truckdrive_inventory,
+    truckdrive_summary,
+)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,1 @@
+--sensor-set cams11_aeva7_ouster3 --min-sensor-coverage 0.95 --min-ego-label-share 0.95 --keep-ego-vehicle

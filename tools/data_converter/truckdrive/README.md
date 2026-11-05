@@ -17,13 +17,21 @@ extracted to disk) and does not depend on the TruckDrive devkit.
 
 ## Usage
 
+The 2.0 conversion (`ncoreV4_v2/truckdrive_cams11`) writes the 21-sensor set of the 103 scenes in
+`ego_labelled_scenes.txt` (batches 28-44, every scene with both ego labels); its arguments are in
+`convert_args_ncorev2.txt`:
+
 ```bash
 bazel run //tools/data_converter/truckdrive -- \
     --root-dir /path/to/TruckDrive/TruckDrive \
     --output-dir /path/to/output \
     truckdrive-v4 \
-    --sequence-list $PWD/tools/data_converter/truckdrive/valid_scenes.txt
+    --sequence-list $PWD/tools/data_converter/truckdrive/ego_labelled_scenes.txt \
+    $(cat tools/data_converter/truckdrive/convert_args_ncorev2.txt)
 ```
+
+Without `--sensor-set` every sensor found is written (the old layout), e.g. for the 645 scenes of
+`valid_scenes.txt`.
 
 ### Convert a single scene
 
@@ -48,16 +56,74 @@ bazel run //tools/data_converter/truckdrive -- \
 | `--aeva-time-shift-ms` | -30 | Assumed time-base shift of the Aeva `time_offset_ns` (deskew mode only) |
 | `--aeva-extra-fields/--no-aeva-extra-fields` | enabled | Store raw Aeva per-point fields as frame generic data |
 | `--class-taxonomy` | coarse | Cuboid class ids: the 9 coarse devkit classes or the fine-grained `class-id` (snake_cased) |
-| `--keep-ego-vehicle/--drop-ego-vehicle` | drop | Keep the recording truck's own cab / trailer boxes (`ego_cab` / `ego_trailer`) |
+| `--keep-ego-vehicle/--drop-ego-vehicle` | drop | Keep the recording truck's own cab / trailer boxes (`ego_cab` / `ego_trailer`); required by the v2 sensor sets |
 | `--max-pose-residual-m` | 0.5 | Trim end trajectory poses farther off the smooth trajectory; refuse scenes with such poses inside |
 | `--trim-to-labels/--no-trim-to-labels` | enabled | Convert only the scene's longest run of consecutive label instants (see below) |
 | `--min-labelled-seconds` | 10.0 | Scenes whose labelled run is shorter are refused (with `--trim-to-labels`) |
+| `--sensor-set` | all | `all`: every sensor found; `cams11_aeva7_ouster3` (2.0): exactly the 11 cameras, 7 Aeva and 3 Ouster units; `cams11_aeva7`: without the Ousters (see below) |
+| `--min-sensor-coverage` | 0.95 | With a v2 sensor set: share of its expected frames each written sensor must have in the clip |
+| `--min-ego-label-share` | 0.95 | With a v2 sensor set: share of the label instants `ego_cab` and `ego_trailer` must each be labelled at |
+| `--invalid-masks/--no-invalid-masks` | enabled | Store the black border caps of each camera as the mask `invalid` |
+| `--mask-frames` / `--mask-black-max` / `--mask-dilate-px` | 16 / 10 / 4 | Frames sampled per camera, black threshold, dilation of the mask |
+| `--template-dims-policy` | unknown_vehicle | Vehicle tracks with template-sized boxes: reclassify as `unknown_vehicle`, or `keep` |
+| `--template-dims-table` | vendored | Template box sizes (`template_dims.tsv`; header only until reviewed, so nothing is reclassified) |
+| `--rig-origin` | dataset | `dataset`: rig on the road below the TF `base_link`; `source`: the old `velodyne` rig |
+| `--overwrite/--no-overwrite` | disabled | Replace a converted scene (otherwise scenes with a meta JSON are left alone) |
 
 Without `--sequence-id` / `--sequence-list`, every scene folder with poses, annotations, lidar and camera
 archives is converted (the official test scenes have no poses and are skipped). The output sequence id is
 the scene folder name. TruckDrive timestamps are relative to the first sample of each scene; NCore
 timestamps are `t_ns / 1000 + 1_000_000` (the offset is stored as `time_offset_us` in the sequence meta
 data) so that boundary extrapolation stays non-negative.
+
+## Sensor set, coverage and skipped scenes
+
+`--sensor-set cams11_aeva7_ouster3` writes exactly 21 sensors, in this order: the 11 cameras common to the 11- and
+15-camera batches (`camera_forward_center_medium`, `camera_forward_{left,right}_{narrow,wide}`,
+`camera_rearward_{left,right}_bottom_medium`, `camera_sideward_{left,right}_{front,back}_wide`), the 7 Aeva units
+and the 3 Ouster units (`lidar_ouster_forward_center`, `lidar_ouster_sideward_left`, `lidar_ouster_sideward_right`).
+The 4 extra cameras of the 15-camera batches and the radars are not written (they are listed in
+`truckdrive_dropped_sensors`), and the camera / lidar / radar selection flags are refused.
+
+A scene is converted only if
+- each of the 21 sensors covers at least `--min-sensor-coverage` (0.95) of the clip: frames written (cameras: whole
+  rolling-shutter windows in the interval; Aeva units: frames with at least one return beyond 1 m; Ouster units: full
+  sweeps, >= 20 ms of `rel_time`, inside the interval) over the frames expected at the sensor's period (cameras and
+  Aeva: median frame spacing; Ouster: 100 ms) in the clip interval. Batches 2-18 record 3 ms Ouster packets instead
+  of sweeps, so their scenes fail this rule;
+- `ego_cab` and `ego_trailer` are each labelled at >= `--min-ego-label-share` (0.95) of the label instants: the
+  depth / occupancy export removes the truck's own LiDAR returns with these boxes, and a fixed box cannot replace
+  the trailer, which swings against the cab. This needs `--keep-ego-vehicle`.
+
+Each sensor's coverage is stored in its component meta data (`coverage`); the camera coverages are also in the
+sequence meta data (`truckdrive_camera_coverage`), the ego shares in `ego_tracks.<class>.instants_covered`.
+
+Each scene is written to `<out>/.staging/<scene>`, checked (exactly the 21 sensors, coverage recomputed from
+the store, both ego shares) and only then moved to `<out>/<scene>`. Every attempted scene gets a done marker
+`<out>/_done/<scene>.json` listing what it produced, or, for a skipped scene, the reason (`sensor_coverage`,
+`ego_labels_incomplete`, `sensor_set_mismatch`, `no_base_link`, `pose_residual`, `short_labelled_run`) with the
+coverage of each sensor or the two ego shares; the run continues with the next scene and ends with
+`<out>/skipped_scenes.tsv` and a summary by reason and failing sensor.
+
+`ego_labelled_scenes.txt` lists the 103 candidates: of the 219 old clips of batches 21-44 with all 11 cameras and 7
+Aeva units, 69 have no trailer labels, 6 have trailer labels at only 0.5-5.5 % of their instants and 41 (batch 23)
+no ego labels at all (scenes per batch: 28: 9, 35: 16, 36: 4, 37: 1, 38: 19, 40: 5, 41: 8, 42: 12, 44: 29). All
+103 record cameras at 10 Hz; labels are 10 Hz in batches 28-40 and 5 Hz in 41, 42 and 44 (native rates kept).
+`truckdrive-inventory` gives the final selection on the raw data. Scenes with a camera without frames, such as
+`scene_35_33`, are skipped with `sensor_coverage`; scenes without trailer labels, such as `scene_35_6`, with
+`ego_labels_incomplete`.
+
+Selection tools (see the module docstrings):
+
+- `truckdrive-inventory` reads the raw zips only and writes, per candidate, the coverage of every sensor (the
+  Ouster sweeps counted exactly as the converter writes them), the ego shares, the selection
+  (`selected_scenes.txt`, `skipped_scenes.tsv`), the `base_link` anchors for the axle-height survey
+  (`base_link_anchors.json`) and ego-label and template-box statistics;
+- `truckdrive-summary` merges the done markers and clips of a conversion root (`converted_scenes.tsv`,
+  `skipped_scenes.tsv`; with `--expected-list`, the difference to the inventory) and counts the clips whose
+  sensor list differs from their sensor set (`sensors_not_ok`, exit 1 if any); the ORD jobs run it at the end;
+- `truckdrive-timing-check` measures the Aeva snapshot timing and the box time of converted clips from
+  traffic-sign plates (old or new root); `--mode ouster` checks the Ouster per-point time base (below).
 
 ## Sensor Assumptions
 
@@ -66,10 +132,21 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
 
 - **Ego poses / rig**: `poses/gt_trajectory.txt` is the pose of `lidar_aeva_forward_center_wide` at the
   10 Hz Aeva timestamps (rows `sync_key t_sec x y z qx qy qz qw`; the one- or two-line headers vary and
-  are skipped). The rig is the FLU `velodyne` frame on the cab, the frame of the 3D boxes:
-  `T_world_rig = T_world_aeva @ T_aeva_velodyne`. The first rig pose is the static
-  `world -> world_global` pose, so `world_global` is the scene-local world frame (the Aeva frame at the
-  start of the scene: not gravity aligned, no geo-reference).
+  are skipped). The source rig is the FLU `velodyne` frame on the cab, the frame of the 3D boxes:
+  `T_world_velodyne = T_world_aeva @ T_aeva_velodyne`. The stored rig is `velodyne` moved to the road below
+  the TF `base_link` (plausibly the rear-axle centre): the translation is `base_link`'s x, y, z in
+  `velodyne` minus the axle height of `rig_origin.json`, the `velodyne` axes are kept, and the offset is
+  recorded per scene in the
+  sequence meta `rig_origin` (with a hash of the chassis TF chain). Scenes without `base_link` are skipped
+  (`no_base_link`). Extrinsics, the trajectory and the cuboids are re-expressed; sensor and box poses in
+  `world_global` do not change. `--rig-origin source` keeps the old `velodyne` rig. The axle height
+  (`base_link` above the road) is one constant, 0.56 m: measured with `measure_rig_origin --anchor-xy-json` on
+  the old clips (7 Aeva + 3 Ouster road fits) of the 103 selected scenes, median 0.562 m, IQR 0.027 m, every batch
+  within 0.025 m and no scene more than 0.103 m off. It misses the nominal 0.48 m (22.5-inch tyre): `base_link` is
+  at (-2.177, 0, -2.528) m in `velodyne` in every batch, yet `velodyne` sits about 0.14 m higher above the road
+  in batches 21-44 than in the (dropped) batches 5-12; accepted by the user. The first rig pose is
+  the static `world -> world_global` pose, so `world_global` is the scene-local world frame (the Aeva frame
+  at the start of the scene: not gravity aligned, no geo-reference).
 - **Trajectory sanity**: each pose is compared with a quadratic fit (over time) of its 5 neighbours on
   either side. Clean trajectories stay below ~0.2 m (1,073 of the 1,539 sequential train/val scenes), but
   253 scenes start or end with 1–10 poses 0.5–5 m off, and 97 (all with a `refined_gt_trajectory`) have
@@ -105,7 +182,12 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   so an ideal pinhole from the `CameraInfo` `K` is stored. Rolling shutter, top to bottom: the file
   timestamp is the start of the readout and the Aeva frame time (the dataset's reference, mid readout) is
   27.9 ms later in every batch checked, so the frame is `[ts, ts + 55.8 ms]`. Images are stored in their
-  native orientation (the forward wide cameras are mounted rotated; the TF tree accounts for it).
+  native orientation (the forward wide cameras are mounted rotated; the TF tree accounts for it). The
+  provider's undistortion leaves black caps at the image borders (about 16 % of a wide, 5 % of a medium
+  and 1 % of a narrow image). They are stored as the camera mask `invalid` (mode `L`, 255 = no image
+  content): pixels black (max RGB <= 10) in all of 16 sampled frames that are connected to the image border
+  along a row or column, dilated by 4 px. The masks are sensor constants (the same caps in every frame), not image
+  data; their shares are recorded in the sequence meta `invalid_masks.shares`.
 - **Aeva** (7 FMCW lidars): released as one joint cloud per frame in the forward-center frame, already
   ego-motion compensated to the file timestamp. It is split by `sensor_id` into one lidar per unit
   (`lidar_aeva_<position>`) in its own frame; ids 3-7 were verified by boresight, ids 1/2 follow the
@@ -113,7 +195,10 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   absolute time base of the per-point `time_offset_ns` (1-100 ms) is not documented and could not be
   pinned down: matching moving objects against raw Ouster sweeps gives shifts between about -70 and
   +20 ms depending on scene and unit. By default the cloud is therefore stored as a **snapshot** at the
-  file timestamp (all points at `ts`, frame `[ts, ts]`), which keeps the world geometry exact;
+  file timestamp (all points at `ts`, frame `[ts, ts]`), which keeps the world geometry exact. That the
+  cloud is compensated was verified with `truckdrive-timing-check` on 3 old clips of each of the 21 batches:
+  the along-track position of the returns on traffic-sign plates does not move with their `time_offset`
+  (batch medians |slope| <= 0.47 m/s at 10-33 m/s, plate thickness 0.25-0.49 m), so the snapshot is right;
   `--aeva-time-mode deskew` decompensates with `t = ts + time_offset + shift` instead. The lidar meta data
   records `per_point_time: unknown` (or `assumed`). Intensity is `log1p(reflectivity) / log1p(1e4)`
   (reflectivity is positive and heavy-tailed, median about 10-20); the raw `reflectivity`, signed
@@ -122,8 +207,13 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
 - **Ouster** (OS1-128 forward, OS0-128 sides): raw sweeps in the sensor frame with per-point time
   `file_ts + rel_time_ns`; only the front ~190 deg of each rotation is released. Returns closer than 1 m
   (truck self-hits) are dropped. Intensity is `reflectivity / 255`; `ring` and the raw intensity are kept
-  as generic data. Batches 2-18 store 3 ms packets instead of sweeps; those files are skipped (Aeva and
-  cameras are still converted).
+  as generic data. Batches 2-18 store 3 ms packets instead of sweeps; those files are skipped (with the v2
+  sensor sets such scenes fail the coverage rule). The time base was checked with
+  `truckdrive-timing-check --mode ouster` on the old clips of the 103 scenes (2026-11-05): Ouster returns on vertical
+  surfaces facing along track, shifted by delta = -200 ... +100 ms, against the Aeva snapshot clouds. Over three runs
+  (3 / 5 / all clips at >= 10 m/s per batch) the best delta of every unit in every batch is 0 or +10 ms, never a
+  sweep off, so no `OUSTER_TIME_SHIFT_US` is applied; the residual contrast against delta +- 50 ms is <= 0.8 in all
+  but 1-3 unit-batch cells per run (0.80-0.85, e.g. `forward_center` batch 38: 0.803 in the all-clip run).
 - **Radar** (Continental ARS540): one joint 20 Hz cloud in the `radar_conti542_forward_left_high` frame,
   split by `sensor_id` 1-8 into the eight calibrated radars (the split reproduces the native per-sensor
   range / azimuth / elevation exactly). Ids 9 and 10 have no extrinsic and are dropped. All detections of
@@ -144,15 +234,32 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   plausibly, otherwise per-observation ids. Boxes without valid 3D (2D-only objects: `-1000` / `NaN`)
   or farther than 1 km are skipped, as are DontCare classes and, by default, the ego cab and trailer.
   Class ids are the 9 coarse devkit classes (`passenger_car`, `vehicle`, `semi_truck_cab`, ...) or, with
-  `--class-taxonomy fine`, the fine-grained `class-id`.
+  `--class-taxonomy fine`, the fine-grained `class-id`. The box time was checked with
+  `truckdrive-timing-check` on the same 63 clips: sign plates sit within -0.9 to +4.5 ms (batch medians; all
+  clips +0.4 ms) of their box centre along track, so the 27.9 ms lag holds in every batch and
+  `BOX_TIME_LAG_US_BY_BATCH` stays empty.
+- **Ego tracks**: with `--keep-ego-vehicle` (part of the 2.0 arguments) the recording truck's own cab and
+  trailer boxes become the tracks `ego_cab` and `ego_trailer` (class = track id), at most one box per
+  annotation file each (the one nearest the class's median position; duplicates are counted in the cuboid
+  meta data). They do not count as label instants for the labelled run, and the validator ignores them in
+  its containment and drift checks.
+- **Template-sized boxes**: some `Vehicle` tracks carry boxes with fixed default sizes. Tracks whose boxes
+  mostly match an approved row of `template_dims.tsv` (within 5 mm) become `unknown_vehicle` (poses
+  unchanged; `--template-dims-policy keep` disables it). The vendored table holds only its header until the
+  candidate sizes from `truckdrive-inventory` are reviewed, so nothing is reclassified yet.
 
 ## Testing
 
 ```bash
 bazel test //tools/data_converter/truckdrive:pytest_utils_3_11
+bazel test //tools/data_converter/truckdrive:pytest_converter_unit_3_11
 bazel test //tools/data_converter/truckdrive:pytest_converter_3_11 \
     --test_env=TRUCKDRIVE_DIR=/path/to/TruckDrive/TruckDrive --test_env=TRUCKDRIVE_SCENE=scene_35_34
 ```
+
+`pytest_converter_unit` builds small synthetic scenes (TF tree, trajectory, zips) and covers the sensor set,
+the coverage rule and skip markers, staging, the rig origin from the TF tree, ego tracks, masks, the label
+runs and the inventory / summary tools; it needs no data.
 
 The integration test converts the whole scene (`--no-trim-to-labels`) and checks that the rig trajectory
 reproduces `gt_trajectory` @ TF, that the stored
