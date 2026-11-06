@@ -41,6 +41,7 @@ from ncore.impl.data.v4.components import (
 )
 from tools.data_converter.cadc.utils import CAMERA_MAP, LIDAR_ID, T_BASELINK_LIDAR_TRANSLATION_M
 from tools.data_converter.cadc_clear.converter import RIG_ORIGIN_JSON, CadcClearConverter4, CadcClearConverter4Config
+from tools.data_converter.cadc_clear.utils import GRID_CONVERGENCE_DEG, GRID_SCALE
 from tools.data_converter.converter_test_utils import rig_origin_metadata_problems, sequence_generic_meta
 from tools.data_converter.converter_utils import load_rig_origin
 from tools.data_converter.validate_sequence import FAIL, validate_sequences
@@ -81,8 +82,12 @@ def _quat(R: Rotation) -> Dict[str, float]:
 
 
 def _T_world_lidar(t_s: float) -> np.ndarray:
+    """The released LiDAR pose: base_link drives along true-north x at (v t, 0, 0) with an identity attitude, and its
+    position is published on UTM grid axes about the first fix (s * Rz(gamma), as in the CADC+ release)"""
+    g = np.radians(GRID_CONVERGENCE_DEG)
     T = np.eye(4)
-    T[:3, 3] = (SPEED * t_s + T_BASELINK_LIDAR_TRANSLATION_M[0], 0.0, LIDAR_Z)  # base_link at (v t, 0, 0)
+    T[:3, 3] = (T_BASELINK_LIDAR_TRANSLATION_M[0], 0.0, LIDAR_Z)
+    T[:2, 3] += GRID_SCALE * SPEED * t_s * np.array([np.cos(g), np.sin(g)])
     return T
 
 
@@ -219,8 +224,13 @@ class TestCadcClearConverter(unittest.TestCase):
         np.testing.assert_allclose(lidar[:3, 3], [x0, 0.0, LIDAR_Z + H], atol=1e-5)
 
     def test_poses(self):
+        """The rig poses follow the true-north track (the released UTM grid positions turned back, R3-2a); the
+        released poses are kept as generic data"""
         ego = self.poses.get_generic_data("cadc_plus_ego_poses")
         self.assertEqual(ego.shape, (3, 7))
+        for k in range(3):
+            np.testing.assert_allclose(ego[k, :3], _T_world_lidar(0.1 * k)[:3, 3], atol=1e-9)  # as released
+        self.assertGreater(abs(float(ego[2, 1] - ego[0, 1])), 4e-3)  # the grid turns the 1 m track by 5.4 mm
         lidar = self.reader.open_component_readers(LidarSensorComponent.Reader)[LIDAR_ID]
         refs = [
             lidar.get_frame_generic_meta_data(int(t))["reference_timestamp_us"]
@@ -242,7 +252,9 @@ class TestCadcClearConverter(unittest.TestCase):
             k = int(round((o.timestamp_us - observations[0].timestamp_us) / 100_000))
             box = BOXES[0] if o.track_id == f"{SEQUENCE}_7" else BOXES[1]
             self.assertEqual(o.reference_frame_id, "rig")
-            expected = np.asarray(box.centre) - [SPEED * 0.1 * k, 0.0, -H]  # rig on the road below base_link
+            # moved with the released pose of its frame (exact on that frame's points); rig on the road below base_link
+            T = _T_world_lidar(0.1 * k)
+            expected = np.asarray(box.centre) - T[:3, 3] + [T_BASELINK_LIDAR_TRANSLATION_M[0], 0.0, LIDAR_Z + H]
             np.testing.assert_allclose(o.bbox3.centroid, expected, atol=1e-4)
             np.testing.assert_allclose(o.bbox3.dim, box.dims, atol=1e-6)
             R = Rotation.from_euler("xyz", o.bbox3.rot)
@@ -280,6 +292,8 @@ class TestCadcClearConverter(unittest.TestCase):
         self.assertEqual(meta["cadc_frame_period_us"], 100_000)
         self.assertEqual(meta["cadc_plus_labels"]["boxes"], 6)
         self.assertEqual(meta["cadc_plus_release"]["segments_dataset"], "wiselab/public-cadc-clear-val")
+        correction = meta["cadc_plus_grid_correction"]
+        self.assertEqual((correction["rotation_about_z_deg"], correction["horizontal_scale_divisor"]), (-0.31, 0.99957))
         expected = load_rig_origin(RIG_ORIGIN_JSON, mode="dataset").offset_m
         self.assertEqual(rig_origin_metadata_problems(self.meta, expected), [])
         report = validate_sequences([self.meta], frames_per_sensor=3, require_metadata=True)[0]

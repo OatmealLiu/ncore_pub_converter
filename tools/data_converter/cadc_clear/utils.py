@@ -30,7 +30,8 @@ Conventions, verified on the snowy CADC+ val drives against the original CADC re
   intensity in the LiDAR frame, motion-compensated to the frame timestamp; 1280x1024 PNGs in the labelled geometry.
 - ``ego_pose`` is the LiDAR pose ``T_world_lidar``. Its attitude is the NovAtel attitude (true north); its position is
   the UTM (zone 17) grid position relative to the first fix, which differs from a true-north ENU frame by the grid
-  convergence (+0.29..+0.33 deg at Waterloo) and the UTM scale (0.9995-0.9997), as in the CADC devkit.
+  convergence (+0.29..+0.33 deg at Waterloo) and the UTM scale (0.9995-0.9997), as in the CADC devkit. The converter
+  turns the positions to true north (``grid_to_true_north``) before it builds the rig poses.
 - Camera extrinsics are ``T_LIDAR_CAMxx`` (camera -> LiDAR, OpenCV camera axes); intrinsics are CADC's ``K`` with the
   skew dropped and no distortion.
 - Cuboids are in the world frame: ``position`` is the centre, ``dimensions`` x / y / z the length (along the box
@@ -74,10 +75,26 @@ CATEGORY_MAP: Dict[str, str] = {
 LABEL_SET = "ground-truth"
 
 WORLD_GLOBAL_NOTE = (
-    "cadc_plus:world_at_first_fix: CADC+ ego_pose frame, origin at the GPS/IMU of the first frame; attitude true "
-    "north (NovAtel), positions on UTM zone 17 grid axes (grid convergence +0.29..+0.33 deg, scale 0.9995-0.9997 "
-    "against true-north ENU; CADC devkit convention); no geodetic origin is released"
+    "cadc_plus:world_at_first_fix: origin at the GPS/IMU of the first frame, true-north axes (NovAtel attitude); "
+    "the released ego_pose positions lie on UTM zone 17 grid axes (grid convergence +0.29..+0.33 deg, scale "
+    "0.9995-0.9997 against true-north ENU; CADC devkit convention) and are turned to true north, see "
+    "cadc_plus_grid_correction; no geodetic origin is released"
 )
+# The released ego_pose positions are s * Rz(gamma) times true-north ENU positions (UTM grid convergence and point
+# scale), while the attitudes are true north. Fitted on 13 snowy CADC+ val drives against true-north ENU from the
+# original CADC GPS: gamma +0.293..+0.330 deg, s 0.99951..0.99967, heights equal within 6 mm (round-3 review R3-2a).
+# Applying the release as is would map a static point to places 5.4 mm apart per metre driven (mostly sideways).
+GRID_CONVERGENCE_DEG = 0.31
+GRID_SCALE = 0.99957
+GRID_CORRECTION_META: Dict[str, Any] = {
+    "applied_to": "rig poses: the horizontal ego_pose positions, relative to the first frame",
+    "rotation_about_z_deg": -GRID_CONVERGENCE_DEG,
+    "horizontal_scale_divisor": GRID_SCALE,
+    "residual": "<= 0.02 deg (0.35 mm per metre driven) and <= 1.0e-4 in scale over the fitted drives",
+    "boxes": "moved into the rig frame with the released ego_pose of their frame (exact on that frame's points)",
+    "evidence": "13 snowy CADC+ val drives against true-north ENU from the CADC GPS: grid convergence "
+    "+0.293..+0.330 deg, scale 0.99951..0.99967",
+}
 TIMESTAMPS_NOTE = (
     "CADC+ frame timestamps (ns, equal to the CADC LiDAR timestamps: local EST strings parsed as UTC; add 18000 s "
     "for true UTC); every camera image is stored at its frame timestamp (CADC cameras trigger 0.2-1.2 ms before it)"
@@ -176,6 +193,18 @@ def pose_to_T(pose: Mapping[str, Any]) -> np.ndarray:
     T[:3, :3] = Rotation.from_quat([q["qx"], q["qy"], q["qz"], q["qw"]]).as_matrix()
     T[:3, 3] = [p["x"], p["y"], p["z"]]
     return T
+
+
+def grid_to_true_north(positions: np.ndarray, origin: np.ndarray) -> np.ndarray:
+    """Released (UTM grid) positions [N, 3] -> true-north positions [N, 3]: the horizontal offsets from ``origin``
+    are rotated by -GRID_CONVERGENCE_DEG about z and divided by GRID_SCALE; heights stay as released"""
+    p = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
+    o = np.asarray(origin, dtype=np.float64).reshape(3)
+    a = np.radians(-GRID_CONVERGENCE_DEG)
+    R = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    out = p.copy()
+    out[:, :2] = o[:2] + ((p[:, :2] - o[:2]) @ R.T) / GRID_SCALE
+    return out
 
 
 EGO_POSE_FIELDS: Tuple[str, ...] = ("x", "y", "z", "qx", "qy", "qz", "qw")

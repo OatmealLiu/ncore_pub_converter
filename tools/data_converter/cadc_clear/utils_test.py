@@ -30,11 +30,14 @@ from tools.data_converter.cadc.utils import CADC_CATEGORY_MAP, CAMERA_MAP
 from tools.data_converter.cadc_clear.utils import (
     CAMERA_IDS,
     CATEGORY_MAP,
+    GRID_CONVERGENCE_DEG,
+    GRID_SCALE,
     box_world_to_rig_array,
     ego_pose_row,
     extrinsics_to_T,
     find_release,
     frame_period_us,
+    grid_to_true_north,
     image_size,
     label_statistics,
     pose_to_T,
@@ -77,6 +80,19 @@ class TestCadcClearUtils(unittest.TestCase):
         self.assertEqual(len(ego_pose_row(pose)), 7)
         E = extrinsics_to_T({"translation": {"x": 0.5, "y": 0.0, "z": -0.6}, "rotation": _quat(R)})
         np.testing.assert_allclose(E[:3, :3], R, atol=1e-12)
+
+    def test_grid_to_true_north(self):
+        """Positions released as s * Rz(gamma) * true-north offsets about the first fix come back to true north;
+        heights stay (round-3 review R3-2a)"""
+        s = np.linspace(0.0, 1.0, 50)[:, None]
+        north = [100.0, -40.0, 3.0] + s * [160.0, 120.0, 2.0] + np.sin(6 * s) * [0.0, 15.0, 0.0]  # a 200 m track
+        g = np.radians(GRID_CONVERGENCE_DEG)
+        R = np.array([[np.cos(g), -np.sin(g)], [np.sin(g), np.cos(g)]])
+        grid = north.copy()
+        grid[:, :2] = north[0, :2] + GRID_SCALE * (north[:, :2] - north[0, :2]) @ R.T
+        self.assertGreater(float(np.linalg.norm(grid - north, axis=1).max()), 0.8)  # 5.4 mm per metre of track
+        np.testing.assert_allclose(grid_to_true_north(grid, grid[0]), north, atol=1e-9)
+        np.testing.assert_array_equal(grid_to_true_north(grid, grid[0])[:, 2], grid[:, 2])
 
     def test_box_world_to_rig(self):
         """A rig-frame box moved into the world with the ego pose comes back exactly, tilt included"""

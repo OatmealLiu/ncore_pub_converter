@@ -20,8 +20,10 @@ Ego Poses
 ^^^^^^^^^
 The release gives the LiDAR pose of each frame. Its attitude is CADC's NovAtel attitude (true north); its positions are
 UTM grid positions relative to the first fix, as in the CADC devkit, which differ from a true-north ENU frame by the
-grid convergence (about 0.3 deg) and the UTM scale. They are kept as released, since the labels were made in this
-frame. The rig is CADC's ``base_link`` moved down onto the road by 0.32 m.
+grid convergence (about 0.3 deg) and the UTM scale. The converter turns the positions back to true north about the
+first fix (rotation by -0.31 deg, division by 0.99957; residual at most 0.02 deg), so static points keep their place
+over a drive, and records this as ``cadc_plus_grid_correction``. The boxes are moved into the rig frame with the
+released pose of their frame. The rig is CADC's ``base_link`` moved down onto the road by 0.32 m.
 
 Camera Sensors
 ^^^^^^^^^^^^^^

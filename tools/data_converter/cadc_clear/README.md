@@ -71,13 +71,23 @@ its timestamps equal CADC's, and its boxes are CADC's boxes with at least one Li
   CADC's NovAtel-derived LiDAR pose in attitude; 0.0000 deg). Its positions are UTM (zone 17) grid positions relative to
   the first fix, as in the CADC devkit: against the true-north ENU frame of the CADC converter they are rotated by the
   grid convergence (+0.29..+0.33 deg at Waterloo) and scaled by the UTM factor (0.9995-0.9997), with mm residuals
-  (fitted on 13 moving snowy drives). Without a geodetic origin in the release this cannot be undone exactly, so the
-  poses are kept as released (sequence meta `world_global`); the labels and points were aligned in this frame.
-  `base_link -> world = T_world_lidar @ inv(T_BASELINK_LIDAR)`, re-anchored at the first frame, with
-  constant-velocity boundary poses. The ego poses are kept as poses generic data (`cadc_plus_ego_poses`).
+  (fitted on 13 moving snowy drives). With the attitudes true north, a static point mapped from two frames would land
+  5.4 mm apart per metre driven, mostly sideways (0.2-0.55 m over 40-100 m in an accumulated map). The converter
+  therefore turns the positions back to true north about the first fix before it builds the rig poses (round-3
+  review R3-2a, `grid_to_true_north`): the horizontal offsets are rotated by -0.31 deg about z and divided by
+  0.99957, the fitted means (residual <= 0.02 deg, 0.35 mm per metre); heights stay as released. No geodetic origin
+  is released, so the per-drive values cannot be computed; the sequence meta records the correction
+  (`cadc_plus_grid_correction`, `world_global`). `base_link -> world = T_world_lidar @ inv(T_BASELINK_LIDAR)` with the
+  corrected positions, re-anchored at the first frame, with constant-velocity boundary poses. The released ego poses
+  are kept as poses generic data (`cadc_plus_ego_poses`), and the boxes are moved into the rig frame with them
+  (below).
 - **LiDAR** (`lidar_top`): float32 x, y, z, intensity in the LiDAR frame, motion-compensated to the frame timestamp
-  like the CADC labelled sweeps (the snowy CADC+ sweeps are the labelled files; the clear sweeps show the same seam
-  statistics). Per-point times and de-skew as for CADC (`per_point_time` "derived: ...").
+  like the CADC labelled sweeps (the snowy CADC+ sweeps are the labelled files). Signed seam test (round-3 review
+  R3-2b, 2026-11-06): on flat ground the steep rings of a raw sweep are continuous across the seam behind the car,
+  while a sweep compensated to one time jumps by -v x 0.1 s there. The 14 moving clear drives jump by -v x 0.1 s
+  (median ratio 1.04; `2018_02_22_0022` at 14.3 m/s: -1.30 m), as the snowy control does (pooled slope -0.070 s
+  clear, -0.069 s snowy), so the clear sweeps are compensated. Per-point times and de-skew as for CADC
+  (`per_point_time` "derived: ...").
 - **Cameras**: the release PNGs (1280x1024) are passed through; intrinsics are `IdealPinhole(K)` with the release's
   `K` (CADC's `K` without skew; no distortion is released), CADC's camera model decision. Extrinsics are the release's
   `T_LIDAR_CAMxx` (verified equal to the CADC calibration within 2.4e-5) composed with `T_BASELINK_LIDAR`. Every image

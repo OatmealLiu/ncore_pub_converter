@@ -59,6 +59,7 @@ from tools.data_converter.cadc_clear.utils import (
     CAMERA_IDS,
     CATEGORY_MAP,
     EGO_POSE_FIELDS,
+    GRID_CORRECTION_META,
     IMAGE_GEOMETRY_NOTE,
     LABEL_SET,
     TIMESTAMPS_NOTE,
@@ -69,6 +70,7 @@ from tools.data_converter.cadc_clear.utils import (
     extrinsics_to_T,
     find_release,
     frame_period_us,
+    grid_to_true_north,
     image_size,
     label_statistics,
     load_release,
@@ -147,9 +149,10 @@ class CadcClearConverter4(FileBasedDataConverter):
     - Rig: CADC ``base_link`` (``T_BASELINK_LIDAR``, identical on all CADC dates) moved straight down onto the road by
       the dataset constant of ``rig_origin.json``.
     - Poses: the CADC+ ``ego_pose`` (LiDAR pose) of each frame, ``base_link -> world = T_world_lidar @
-      inv(T_BASELINK_LIDAR)``, re-anchored at the first frame (``world_global`` = the CADC+ world frame, see
-      ``WORLD_GLOBAL_NOTE``); constant-velocity boundary poses cover the sequence margin. The ego poses are kept as
-      poses generic data.
+      inv(T_BASELINK_LIDAR)``, with the released UTM grid positions turned to true north about the first frame
+      (``grid_to_true_north``; the attitudes are true north already), re-anchored at the first frame
+      (``world_global``, see ``WORLD_GLOBAL_NOTE``); constant-velocity boundary poses cover the sequence margin. The
+      released ego poses are kept as poses generic data.
     - LiDAR: the CADC labelled sweeps (motion-compensated to the frame timestamp) de-skewed back to raw per-point-time
       rays with per-point times derived as for CADC.
     - Cameras: the CADC+ PNGs passed through, ``IdealPinhole(K)`` (CADC's decision), extrinsics ``T_BASELINK_LIDAR @
@@ -251,9 +254,13 @@ class CadcClearConverter4(FileBasedDataConverter):
         lidar_ids = self.get_active_lidar_ids([LIDAR_ID])
         calibrations = self._calibrations(frames)
 
-        # rig (base_link) -> LiDAR -> CADC+ world (T_A_B maps B -> A)
+        # rig (base_link) -> LiDAR -> CADC+ world (T_A_B maps B -> A). The released poses move the world boxes into
+        # the rig frame (exact on their own frame's points); the rig poses use the positions turned from the UTM grid
+        # to true north about the first frame (round-3 review R3-2a), so a static point keeps its place over the drive
         T_world_lidar = np.stack([pose_to_T(f["ego_pose"]) for f in frames])
-        T_world_rig = T_world_lidar @ se3_inverse(self.T_baselink_lidar)
+        T_world_lidar_north = T_world_lidar.copy()
+        T_world_lidar_north[:, :3, 3] = grid_to_true_north(T_world_lidar[:, :3, 3], T_world_lidar[0, :3, 3])
+        T_world_rig = T_world_lidar_north @ se3_inverse(self.T_baselink_lidar)
 
         seq_start_us = int(ts_us[0]) - SEQUENCE_INTERVAL_MARGIN_US
         seq_end_us = int(ts_us[-1]) + SEQUENCE_INTERVAL_MARGIN_US
@@ -294,6 +301,7 @@ class CadcClearConverter4(FileBasedDataConverter):
                 "cadc_plus_release": self.release.provenance(),
                 "cadc_plus_sample_uuid": str(sample.get("uuid")),
                 "world_global": WORLD_GLOBAL_NOTE,
+                "cadc_plus_grid_correction": GRID_CORRECTION_META,
                 "cadc_frame_period_us": frame_period_us(ts_us),
                 "cadc_timestamps": TIMESTAMPS_NOTE,
                 "cadc_plus_labels": {
@@ -312,7 +320,8 @@ class CadcClearConverter4(FileBasedDataConverter):
             component_groups.poses_component_group,
             {
                 "calibration_type": "cadc_plus:release_json (the CADC calibration)",
-                "egomotion_type": "cadc_plus:ego_pose (LiDAR pose: NovAtel attitude, UTM grid positions)",
+                "egomotion_type": "cadc_plus:ego_pose (LiDAR pose: NovAtel attitude; UTM grid positions turned to "
+                "true north about the first frame, see cadc_plus_grid_correction)",
                 "rig_frame": "cadc:base_link",
                 "rig_frame_note": RIG_FRAME_NOTE,
             },
@@ -345,7 +354,7 @@ class CadcClearConverter4(FileBasedDataConverter):
             data={"cadc_plus_ego_poses": ego, "cadc_plus_ego_pose_timestamps_us": ts_us.astype(np.uint64)},
             meta_data={
                 "cadc_plus_ego_pose_fields": list(EGO_POSE_FIELDS),
-                "cadc_plus_ego_pose_frame": "LiDAR -> CADC+ world (T_world_lidar)",
+                "cadc_plus_ego_pose_frame": "LiDAR -> CADC+ world (T_world_lidar), as released (UTM grid positions)",
             },
         )
 
