@@ -66,10 +66,22 @@ Cuboids are stored relative to ``world_global`` with the PandaSet ``uuid`` as tr
 native labels (snake_cased). PandaSet's width/length order and its ``yaw = 0`` facing +y are converted
 to the NCore ``BBox3`` convention. The PandarGT-timed duplicate of objects annotated for both lidars is
 dropped by default. Each box is stamped at the median capture time of its own lidar's returns (up to
-100 ms before the frame time): over all 103 sequences, the along-track offset between the Pandar64 and
-the PandarGT box of the same moving object grows with speed times their capture-time difference
+100 ms before the frame time): over all 103 sequences (44,220 box pairs), the along-track offset between the
+Pandar64 and the PandarGT box of the same moving object grows with speed times their capture-time difference
 (slope 0.92), so the boxes describe the objects at their capture time. ``--cuboid-time lidar-frame``
 keeps the old lidar frame stamps.
+
+Two rules keep every track's stamps strictly increasing, as the validator's ``cuboid_track_time`` check
+requires:
+
+- **Repeated sweeps.** When a lidar's sweep repeats the previous frame's (same per-point times), that lidar's
+  boxes in the frame have no capture time of their own and are dropped (152 boxes in 41 sequences).
+- **Sweep seam.** A box stamped at or before its track's previous box is dropped: a box on the Pandar64 seam is
+  seen at the end of one sweep and the start of the next, a fraction of a millisecond apart (10 boxes in 4
+  sequences).
+
+Both are counted in the cuboid component's ``cuboid_time`` metadata (``dropped_repeated_sweep``,
+``dropped_not_after_previous``).
 
 Usage
 -----

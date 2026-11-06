@@ -730,20 +730,35 @@ class PandasetConverter4(FileBasedDataConverter):
         (``cuboid_time == "capture"``) at the capture time of their own lidar's returns.
 
         In capture mode, a frame whose sweep of a lidar repeats the previous frame's (same per-point-time
-        fingerprint, the lidar decoder's ``duplicate_window``) gives that lidar's boxes no capture time of their own:
-        the repeated points carry the previous frame's times and were re-compensated with this frame's pose. Those
-        boxes are dropped and counted (``dropped_repeated_sweep``). A box whose capture time is not after its track's
-        previous stamp (a box on the Pandar64 sweep seam seen at the end of one sweep and the start of the next) is
-        dropped too (``dropped_not_after_previous``), so every track's stamps strictly increase."""
+        fingerprint, the lidar decoder's ``duplicate_window``; every frame's sweeps are fingerprinted, with or without
+        boxes) gives that lidar's boxes no capture time of their own: the repeated points carry the previous frame's
+        times and were re-compensated with this frame's pose. Those boxes are dropped and counted per frame that drops
+        any (``dropped_repeated_sweep``). A box whose capture time is not after its track's previous stamp (a box on
+        the Pandar64 sweep seam seen at the end of one sweep and the start of the next) is dropped too and listed with
+        its LiDAR and step (``dropped_not_after_previous``), so every track's stamps strictly increase."""
         observations: List[CuboidTrackObservation] = []
         unmapped: Dict[str, int] = {}
         sources: Counter = Counter()
         deltas_ms: List[float] = []
-        dropped_repeated: Dict[str, int] = {}
+        dropped_repeated: Dict[str, int] = {}  # frame -> boxes dropped (frames that drop boxes only)
         dropped_not_after: Dict[str, int] = {}
+        not_after_drops: List[Dict[str, Any]] = []  # frame, track, LiDAR, step to the track's previous stamp
         last_stamp: Dict[str, int] = {}  # track -> last kept capture stamp
         previous_fp: Dict[int, Tuple[int, Tuple[int, str]]] = {}  # sensor -> (frame, fingerprint)
+        lidar_of = {d: lidar_id for lidar_id, d in LIDAR_MAP.items()}
         for frame, ts in enumerate(tqdm.tqdm(lidar_frame_ts_us.tolist(), desc="Process cuboids")):
+            lidar_df: Optional[pd.DataFrame] = None
+            repeated = set()
+            if self.cuboid_time == "capture":
+                # every frame's sweep fingerprints, before any frame is skipped: a sweep that repeats frame k-1's must
+                # be recognised even when frame k-1 has no (mapped) boxes
+                lidar_df = read_pickle_gz(seq_dir / "lidar" / f"{frame:02d}.pkl.gz")
+                for d in (0, 1):
+                    fp = pandargt_rows_fingerprint(lidar_df[lidar_df["d"] == d])
+                    prev = previous_fp.get(d)
+                    if fp[0] and prev is not None and prev[0] == frame - 1 and prev[1] == fp:
+                        repeated.add(d)
+                    previous_fp[d] = (frame, fp)
             path = seq_dir / "annotations" / "cuboids" / f"{frame:02d}.pkl.gz"
             if not path.exists():
                 continue
@@ -755,26 +770,33 @@ class PandasetConverter4(FileBasedDataConverter):
                     rows.append(row)
             if not rows:
                 continue
-            if self.cuboid_time == "capture":
-                lidar_df = read_pickle_gz(seq_dir / "lidar" / f"{frame:02d}.pkl.gz")
-                repeated = set()
-                for d in (0, 1):
-                    fp = pandargt_rows_fingerprint(lidar_df[lidar_df["d"] == d])
-                    prev = previous_fp.get(d)
-                    if fp[0] and prev is not None and prev[0] == frame - 1 and prev[1] == fp:
-                        repeated.add(d)
-                    previous_fp[d] = (frame, fp)
-                if repeated:
-                    kept = [r for r in rows if cuboid_lidar(r) not in repeated]
+            if lidar_df is not None:  # capture mode
+                kept = [r for r in rows if cuboid_lidar(r) not in repeated]
+                if len(kept) < len(rows):
                     dropped_repeated[str(frame)] = len(rows) - len(kept)
-                    rows = kept
-                    if not rows:
-                        continue
+                    self.logger.warning(
+                        f"frame {frame}: {[lidar_of[d] for d in sorted(repeated)]} sweep repeats frame {frame - 1}'s, "
+                        f"{len(rows) - len(kept)} of its boxes dropped"
+                    )
+                rows = kept
+                if not rows:
+                    continue
                 lidar_xyz_world = (T_world_rig_ps[frame] @ np.asarray(T_lidar_top_rig, dtype=np.float64))[:3, 3]
                 times, row_sources = cuboid_capture_times_us(lidar_df, pd.DataFrame(rows), lidar_xyz_world)
-                keep = after_previous_stamp([str(r["uuid"]) for r in rows], times.tolist(), last_stamp)
+                steps: List[Optional[int]] = []
+                keep = after_previous_stamp([str(r["uuid"]) for r in rows], times.tolist(), last_stamp, steps)
                 if not all(keep):
                     dropped_not_after[str(frame)] = keep.count(False)
+                    for r, step, k in zip(rows, steps, keep):
+                        if k:
+                            continue
+                        lidar = lidar_of[cuboid_lidar(r)]
+                        drop = {"frame": frame, "track": str(r["uuid"]), "lidar": lidar, "step_us": step}
+                        not_after_drops.append(drop)
+                        self.logger.warning(
+                            f"frame {frame}: {drop['lidar']} box of track {drop['track']} stamped {step} us after its "
+                            "previous box, dropped"
+                        )
                     rows = [r for r, k in zip(rows, keep) if k]
                     times, row_sources = times[np.asarray(keep)], [s for s, k in zip(row_sources, keep) if k]
             else:
@@ -797,12 +819,13 @@ class PandasetConverter4(FileBasedDataConverter):
             self.logger.warning(f"Skipped cuboids with unmapped labels: {unmapped}")
         if dropped_repeated:
             self.logger.warning(
-                f"Dropped {sum(dropped_repeated.values())} boxes of repeated lidar sweeps (frames {sorted(dropped_repeated)})"
+                f"Dropped {sum(dropped_repeated.values())} boxes of repeated lidar sweeps "
+                f"(frames {sorted(int(k) for k in dropped_repeated)})"
             )
         if dropped_not_after:
             self.logger.warning(
                 f"Dropped {sum(dropped_not_after.values())} boxes stamped at or before their track's previous box "
-                f"(frames {sorted(dropped_not_after)})"
+                f"(frames {sorted(int(k) for k in dropped_not_after)})"
             )
 
         if observations:
@@ -827,6 +850,7 @@ class PandasetConverter4(FileBasedDataConverter):
                         "dropped_not_after_previous": {
                             "boxes": int(sum(dropped_not_after.values())),
                             "frames": dropped_not_after,
+                            "drops": not_after_drops,
                         },
                     }
                 },

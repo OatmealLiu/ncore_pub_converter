@@ -82,8 +82,9 @@ annotations is converted. The output sequence id is the PandaSet folder name (e.
   PandarGT follows from its static calibration relative to the Pandar64. Camera extrinsics are
   estimated per camera from its own world poses so projections match PandaSet's camera poses. Only
   captures with a PandaSet timestamp on the trigger grid enter the fit, each with the pose of the
-  frame of its own sweep (copies of one image carry the poses of their own slots, up to 13 cm apart
-  on `054`); the fit spread is recorded as `pandaset_camera_frames.extrinsic_fit` and a warning is
+  frame of its own sweep (the copies of one image carry poses near its stamped time that drift by up to 13 cm
+  on `054`, not the poses of their own slots, which would be metres apart); the fit spread is recorded as
+  `pandaset_camera_frames.extrinsic_fit` and a warning is
   logged above 5 cm / 0.1 deg. On sequences whose cameras repeat frames this moves every extrinsic against
   the old (pre-2.0) conversion, which fitted copies with stale timestamps: on `054` by 1.5-1.7 cm and 0.04 deg,
   a correction (the fit spread is now <= 1 cm, against up to 11 cm before); `--camera-repeats legacy`
@@ -127,18 +128,22 @@ annotations is converted. The output sequence id is the PandaSet folder name (e.
   returns inside a box were captured up to 100 ms before the frame time (median -55 ms, depending on the
   azimuth). `--cuboid-time capture` stamps each box at the median time of its own lidar's returns (else of
   an azimuth sector around it, else of the frame). This is the default: in the raw-data survey of all 103
-  sequences, the along-track offset between the Pandar64 and the PandarGT box of 44,220 moving objects grows with
-  speed x (their capture-time difference) with slope 0.92 (corr 0.80), so the boxes describe the objects at their
-  capture time; `--cuboid-time lidar-frame` keeps the old frame stamps. In a frame whose PandarGT (or
-  Pandar64) sweep repeats the previous frame's, that lidar's boxes have no capture time of their own (the repeated
-  points carry the previous frame's times), so in capture mode they are dropped (about 160 boxes in 49 sequences
-  would otherwise jump back in time). Consecutive Pandar64 sweeps overlap by about 3 ms at the seam, so a box on
-  the seam is seen at the end of one sweep and the start of the next, and its second capture time can come out a
-  fraction of a millisecond earlier (048: 4 tracks, 0.18 ms); a box stamped at or before its track's previous box
-  is dropped too. The validator's `cuboid_track_time` check requires every track's stamps to strictly increase.
-  The cuboid component records `cuboid_time` (mode, fallback counts, capture - frame time,
-  `dropped_repeated_sweep`, `dropped_not_after_previous`). Static classes (cones, pylons,
-  signs, ...) are listed in the sequence meta `static_classes`.
+  sequences, over 44,220 box pairs (the Pandar64 and the PandarGT box of one moving object in one frame), the
+  along-track offset between the two boxes grows with speed x their capture-time difference with slope 0.92 (corr
+  0.80, pooled; per sequence the median slope is 0.90, and 20 of the 95 sequences with at least 30 pairs lie outside
+  0.7-1.3), so the boxes describe the objects at their capture time; `--cuboid-time lidar-frame` keeps the old
+  frame stamps. In a frame whose PandarGT (or Pandar64) sweep repeats the previous frame's (every frame's sweeps
+  are fingerprinted, with or without boxes), that lidar's boxes have no capture time of their own (the repeated
+  points carry the previous frame's times), so in capture mode they are dropped: 152 boxes in 41 of the 103
+  sequences (56 of the 86 repeated sweeps carry boxes of their lidar). Consecutive Pandar64 sweeps overlap by about
+  3 ms at the seam, so a box on the seam is seen at the end of one sweep and the start of the next, and its second
+  capture time can come out a fraction of a millisecond earlier; a box stamped at or before its track's previous
+  box is dropped too: 10 boxes in 4 sequences (046, 048, 052, 062), all Pandar64-timed, 0.04-0.74 ms before the
+  previous stamp. The validator's `cuboid_track_time` check requires every track's stamps to strictly increase.
+  The cuboid component records `cuboid_time`: mode, fallback counts, capture - frame time, `dropped_repeated_sweep`
+  and `dropped_not_after_previous` (boxes, and per frame only the frames that drop boxes; the latter also lists
+  each drop's track, LiDAR and step from the previous stamp, which the converter logs too). Static classes (cones,
+  pylons, signs, ...) are listed in the sequence meta `static_classes`.
 
 ## Coordinate frames
 

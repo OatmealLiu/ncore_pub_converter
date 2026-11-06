@@ -16,7 +16,7 @@
   ],
   "nominal": {
     "road_depth_m": 0.33,
-    "source": "spec 06 PS-R6 default (probe 054: fused plane -0.321, semseg plane -0.296); provisional until measure_rig_origin over all 103 sequences"
+    "source": "spec 06 PS-R6 default (probe 054: fused plane -0.321, semseg plane -0.296); the offset is the measurement below (measure_rig_origin over all 103 sequences)"
   },
   "measurement": {
     "tool": "measure_rig_origin (fused capture-time LiDAR road plane, 4-15 m ring, validator estimate_road_plane)",

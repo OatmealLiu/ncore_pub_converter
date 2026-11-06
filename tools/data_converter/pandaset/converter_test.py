@@ -58,6 +58,7 @@ from tools.data_converter.pandaset.converter import RIG_ORIGIN_JSON, PandasetCon
 from tools.data_converter.pandaset.utils import (
     CAMERA_MAP,
     LIDAR_MAP,
+    PANDASET_CATEGORY_MAP,
     T_POSE_RIG,
     list_sequences,
     pandargt_rows_fingerprint,
@@ -257,7 +258,18 @@ class TestPandasetConverter(unittest.TestCase):
             )
 
     def test_lidar_frame_accounting(self):
-        """Both LiDARs account for every source frame; skipped lidar_front frames are listed with a reason."""
+        """Both LiDARs account for every source frame; skipped lidar_front frames are listed with a reason; the
+        duplicate_window skips are exactly the frames whose sweep repeats the previous frame's (per-point times;
+        lidar_front frame 79 in 001, frames 1 and 79 in 054)."""
+        repeats: Dict[str, List[int]] = {lidar_id: [] for lidar_id in LIDAR_MAP}
+        previous: Dict[str, Any] = {}
+        for frame in range(len(read_json(self.seq_dir / "lidar" / "timestamps.json"))):
+            df = read_pickle_gz(self.seq_dir / "lidar" / f"{frame:02d}.pkl.gz")
+            for lidar_id, d in LIDAR_MAP.items():
+                fp = pandargt_rows_fingerprint(df[df["d"] == d])
+                if fp[0] and fp == previous.get(lidar_id):
+                    repeats[lidar_id].append(frame)
+                previous[lidar_id] = fp
         for lidar_id, reader in self.reader.open_component_readers(LidarSensorComponent.Reader).items():
             meta = _json(reader.generic_meta_data)
             accounting = meta["frame_accounting"]
@@ -268,6 +280,9 @@ class TestPandasetConverter(unittest.TestCase):
             for entry in skipped:
                 self.assertIn(entry["reason"], ("duplicate_window", "non_monotonic_window", "outside_interval"))
             self.assertIn("measured", meta["per_point_time"])
+            duplicates = [e["pandaset_frame_index"] for e in skipped if e["reason"] == "duplicate_window"]
+            self.assertEqual(duplicates, repeats[lidar_id], lidar_id)
+            self.assertEqual(accounting["dropped"].get("duplicate_window", 0), len(repeats[lidar_id]), lidar_id)
 
     def test_lidar_semseg_aligned(self):
         if not (self.seq_dir / "annotations" / "semseg" / "classes.json").exists():
@@ -333,31 +348,31 @@ class TestPandasetConverter(unittest.TestCase):
 
         t_L = np.rint(np.array(read_json(self.seq_dir / "lidar" / "timestamps.json")) * 1e6).astype(np.int64)
         expected: Dict[str, List[Any]] = {}  # uuid -> [window] in frame order
-        dropped = 0
+        dropped: Dict[str, int] = {}  # frame -> boxes of a repeated sweep (frames that drop any)
         previous: Dict[int, Any] = {}
         for k, t in enumerate(t_L.tolist()):
-            path = self.seq_dir / "annotations" / "cuboids" / f"{k:02d}.pkl.gz"
-            if not path.exists():
-                continue
-            rows = select_cuboids(read_pickle_gz(path), True)
-            if not len(rows):
-                continue
             lidar = read_pickle_gz(self.seq_dir / "lidar" / f"{k:02d}.pkl.gz")
             repeated = set()
-            for d in (0, 1):
+            for d in (0, 1):  # every frame's sweeps, with or without boxes
                 fp = pandargt_rows_fingerprint(lidar[lidar["d"] == d])
                 if fp[0] and previous.get(d) == (k - 1, fp):
                     repeated.add(d)
                 previous[d] = (k, fp)
+            path = self.seq_dir / "annotations" / "cuboids" / f"{k:02d}.pkl.gz"
+            if not path.exists():
+                continue
+            rows = select_cuboids(read_pickle_gz(path), True)
+            rows = rows[[PANDASET_CATEGORY_MAP.get(label) is not None for label in rows["label"]]]  # stored labels
             gt_t = lidar[lidar["d"] == 1]["t"].to_numpy()
             gt_window = (round(gt_t.min() * 1e6), round(gt_t.max() * 1e6)) if len(gt_t) else (t, t)
             for uuid, sensor in zip(rows["uuid"].astype(str), rows["cuboids.sensor_id"]):
                 if (1 if sensor == 1 else 0) in repeated:
-                    dropped += 1
+                    dropped[str(k)] = dropped.get(str(k), 0) + 1
                     continue
                 window = (gt_window[0] - 5_000, gt_window[1] + 5_000) if sensor == 1 else (t - 105_000, t + 5_000)
                 expected.setdefault(uuid, []).append(window)
-        self.assertEqual(meta["dropped_repeated_sweep"]["boxes"] > 0, dropped > 0)
+        self.assertEqual(meta["dropped_repeated_sweep"]["frames"], dropped)
+        self.assertEqual(meta["dropped_repeated_sweep"]["boxes"], sum(dropped.values()))
         # the stored stamps fall in their frames' windows in order; the missing ones were stamped at or before their
         # track's previous box (sweep seam) and are counted in the meta
         not_after = 0
@@ -371,7 +386,15 @@ class TestPandasetConverter(unittest.TestCase):
                 self.assertLess(k, len(windows), f"{uuid}: stamp {stamp} outside its frames' windows {windows}")
                 k += 1
             not_after += len(windows) - len(stamps[uuid])
-        self.assertEqual(not_after, meta["dropped_not_after_previous"]["boxes"])
+        not_after_meta = meta["dropped_not_after_previous"]
+        self.assertEqual(not_after, not_after_meta["boxes"])
+        # every such drop is listed with its LiDAR and its step from the track's previous stamp (<= 0)
+        self.assertEqual(len(not_after_meta["drops"]), not_after)
+        self.assertEqual(sum(not_after_meta["frames"].values()), not_after)
+        for drop in not_after_meta["drops"]:
+            self.assertIn(drop["lidar"], LIDAR_MAP)
+            self.assertLessEqual(drop["step_us"], 0, drop)
+            self.assertIn(str(drop["frame"]), not_after_meta["frames"])
 
     def test_vehicle_pose_is_pandaset_pose(self):
         """The rig trajectory is PandaSet's lidar/poses.json (re-axed), moved by the rig origin."""

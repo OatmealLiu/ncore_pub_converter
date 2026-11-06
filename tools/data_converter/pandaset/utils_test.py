@@ -18,7 +18,7 @@
 import io
 import unittest
 
-from typing import Dict, List, Sequence
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
 import pandas as pd
@@ -441,6 +441,10 @@ class TestPandasetTiming(unittest.TestCase):
         self.assertEqual(after_previous_stamp(["a"], [1_200_639], last), [False])  # an equal stamp is not kept either
         self.assertEqual(after_previous_stamp(["a"], [1_300_000], last), [True])
         self.assertEqual(last, {"a": 1_300_000, "b": 1_250_000})
+        # the step from the track's last kept stamp (logged per drop); a box later in the same frame sees the kept one
+        steps: List[Optional[int]] = []
+        keep = after_previous_stamp(["a", "c", "a", "a"], [1_299_820, 5, 1_400_000, 1_400_000], last, steps)
+        self.assertEqual((keep, steps), ([False, True, True, False], [-180, None, 100_000, 0]))
 
     def test_pandargt_duplicate_window(self):
         rows = pd.DataFrame({"t": [1.0, 2.0], "x": [1.0, 2.0], "y": [0.0, 0.0], "z": [0.0, 0.1]})

@@ -746,16 +746,25 @@ def cuboid_capture_times_us(
     return times, sources
 
 
-def after_previous_stamp(track_ids: Sequence[str], stamps: Sequence[int], last: Dict[str, int]) -> List[bool]:
+def after_previous_stamp(
+    track_ids: Sequence[str],
+    stamps: Sequence[int],
+    last: Dict[str, int],
+    steps: Optional[List[Optional[int]]] = None,
+) -> List[bool]:
     """Whether each box's capture stamp is after its track's last kept stamp (``last``: track -> stamp, updated in
-    place with the kept ones).
+    place with the kept ones); ``steps``, if given, receives each box's stamp minus that last kept stamp (None for a
+    track's first box).
 
     Consecutive Pandar64 sweeps overlap by about 3 ms at the seam, so a box on the seam is seen at the end of frame
     k's sweep and at the start of frame k+1's: both capture times fall within a fraction of a millisecond and the
     second can come out earlier (048: 0.18 ms). Such a box observes the same instant again and is not kept."""
     keep: List[bool] = []
     for track_id, stamp in zip(track_ids, stamps):
-        ok = track_id not in last or int(stamp) > last[track_id]
+        step = int(stamp) - last[track_id] if track_id in last else None
+        if steps is not None:
+            steps.append(step)
+        ok = step is None or step > 0
         if ok:
             last[track_id] = int(stamp)
         keep.append(ok)
