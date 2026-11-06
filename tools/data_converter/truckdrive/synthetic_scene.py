@@ -23,6 +23,8 @@ frames of a sensor from the middle of the run. ``ouster_mode`` "sweeps" writes o
 label files. ``structures`` adds vertical plates facing along track beside the route, seen consistently with the
 motion: by the Aeva as snapshots at the file timestamp and by the Ousters with per-point times file timestamp +
 ``rel_time`` (``rel_time`` follows the azimuth over 100 ms; ``ouster_rel_offset_ns`` is added to every ``rel_time``).
+``trailer_swing_deg`` labels a 6 m trailer swung by that angle about the kingpin instead of the straight 15 m one;
+``trailer_returns`` adds its long sides to every Aeva and Ouster frame (self-returns: they move with the truck).
 """
 
 from __future__ import annotations
@@ -110,6 +112,35 @@ def _jpeg(h: int, w: int, cap_px: int) -> bytes:
     return buf.getvalue()
 
 
+KINGPIN_VELODYNE = (-1.0, 0.0)  # (x, y) the swung trailer turns about
+SWUNG_TRAILER_LWH = (6.0, 2.6, 4.0)
+
+
+def swung_trailer_box(swing_deg: float) -> Dict[str, float]:
+    """Label geometry (velodyne frame) of a SWUNG_TRAILER_LWH trailer swung by ``swing_deg`` about the kingpin; at
+    40 deg it reaches |y| = 4.9 m, beyond the fixed truck box (|y| <= 2.8 m) and short of the plates (|y| >= 6 m)"""
+    a = float(np.radians(swing_deg))
+    length, width, height = SWUNG_TRAILER_LWH
+    x = KINGPIN_VELODYNE[0] - length / 2 * float(np.cos(a))
+    y = KINGPIN_VELODYNE[1] - length / 2 * float(np.sin(a))
+    return {"x": x, "y": y, "z": -1.0, "l": length, "w": width, "h": height, "yaw": a}
+
+
+def trailer_sides(box: Dict[str, float], step_m: float = 0.2) -> np.ndarray:
+    """The two long sides of a trailer label (velodyne frame) as points"""
+    gx, gz = np.meshgrid(
+        np.arange(-box["l"] / 2, box["l"] / 2 + 1e-9, step_m), np.arange(-box["h"] / 2, box["h"] / 2 + 1e-9, step_m)
+    )
+    c, s = np.cos(box["yaw"]), np.sin(box["yaw"])
+    sides = []
+    for side in (1.0, -1.0):
+        local = np.stack([gx.ravel(), np.full(gx.size, side * box["w"] / 2), gz.ravel()], axis=1)
+        x = local[:, 0] * c - local[:, 1] * s + box["x"]
+        y = local[:, 0] * s + local[:, 1] * c + box["y"]
+        sides.append(np.stack([x, y, local[:, 2] + box["z"]], axis=1))
+    return np.concatenate(sides)
+
+
 def plates(x_min: float, x_max: float, spacing_m: float = 10.0, step_m: float = 0.2) -> np.ndarray:
     """Vertical plates (1.4 x 2.4 m, normal along x) every ``spacing_m`` on both sides of the route (|y| 6-7.4 m), in
     the trajectory's world frame (the forward-center Aeva frame at time 0: x along the route, z up)"""
@@ -176,6 +207,8 @@ def make_scene(
     with_base_link: bool = True,
     structures: bool = False,
     ouster_rel_offset_ns: int = 0,
+    trailer_swing_deg: Optional[float] = None,
+    trailer_returns: bool = False,
 ) -> Path:
     scene = Path(root) / scene_id
     scene.mkdir(parents=True, exist_ok=True)
@@ -223,6 +256,10 @@ def make_scene(
     unit_drop = {sid: _dropped(sorted(run), (aeva_coverage or {}).get(AEVA_SENSOR_FRAMES[sid])) for sid in aeva_ids}
     ouster_drop = {name: _dropped(sorted(run), (ouster_coverage or {}).get(name)) for name in OUSTER_NAMES}
     world = plates(-70.0, speed_mps * n_frames * AEVA_PERIOD_NS / 1e9 + 70.0) if structures else np.zeros((0, 3))
+    trailer = swung_trailer_box(trailer_swing_deg) if trailer_swing_deg is not None else None
+    # the trailer's sides in the Aeva frame (fixed: they move with the truck); appended last, so every other return
+    # keeps its Aeva unit
+    self_returns = trailer_sides(trailer) - ref_in_velodyne if trailer is not None and trailer_returns else None
     tree = TFTree(tf)
     T_aeva_ouster = {
         name: tree.transform(f"lidar_ouster_{name}", AEVA_REFERENCE_FRAME) for name in OUSTER_NAMES if ouster
@@ -234,6 +271,8 @@ def make_scene(
             plate = np.array([[150.0 - x_ego, 3.0 + dy, 1.0 + dz] for dy in (0, 0.3, 0.6) for dz in (0, 0.3, 0.6)])
             seen = world - [x_ego, 0.0, 0.0]  # the plates in the Aeva frame at the file time (a snapshot)
             pts = np.concatenate([road, plate, seen[np.linalg.norm(seen, axis=1) < 80.0]])
+            if self_returns is not None:
+                pts = np.concatenate([pts, self_returns])
             for j, sid in enumerate(aeva_ids):
                 if i in unit_drop[sid]:
                     continue
@@ -263,6 +302,9 @@ def make_scene(
                         continue
                     if structures:
                         sweep = _ouster_sweep(world, T_aeva_ouster[name], t, speed_mps, ouster_rel_offset_ns, 60.0)
+                        if self_returns is not None:  # at speed 0: fixed in the sensor frame
+                            own = _ouster_sweep(self_returns, T_aeva_ouster[name], t, 0.0, ouster_rel_offset_ns, 60.0)
+                            sweep = np.concatenate([sweep, own])
                     else:
                         sweep = np.zeros((200, OUSTER_N_COLUMNS), dtype=np.float32)
                         sweep[:, :3] = road[:200] + [0.0, 0.0, -1.0]
@@ -292,7 +334,9 @@ def make_scene(
             if i not in ego_drop["ego_cab"]:
                 objects.append({"class-id": "Vehicle-EgoVehicle-Cab", "id": "c", "x": -1.0, "y": 0.0, "z": -1.2,
                                 "l": 3.0, "w": 2.6, "h": 3.4, "yaw": 0.0})  # fmt: skip
-            if i not in ego_drop["ego_trailer"]:
+            if i not in ego_drop["ego_trailer"] and trailer is not None:
+                objects.append({"class-id": "Vehicle-EgoVehicle-Trailer", "id": "t", **trailer})
+            elif i not in ego_drop["ego_trailer"]:
                 yaw = 0.02 * np.sin(t_box)
                 objects.append({"class-id": "Vehicle-EgoVehicle-Trailer", "id": "t", "x": -10.0, "y": 0.0, "z": -1.0,
                                 "l": 15.0, "w": 2.6, "h": 4.0, "yaw": float(yaw)})  # fmt: skip

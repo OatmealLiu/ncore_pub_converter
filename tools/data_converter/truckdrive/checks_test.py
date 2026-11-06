@@ -15,8 +15,8 @@
 
 """Data-free tests of the Ouster time-base check (``truckdrive-timing-check --mode ouster``, round-2 review R2-M3):
 the surface selection, the verdict rules, the fail-closed report and, on a converted synthetic scene whose plates the
-Aeva and Ouster units see consistently with the motion, the measured time base and the positive control (an injected
-shift is reported and FAILs)."""
+Aeva and Ouster units see consistently with the motion, the measured time base, the positive control (an injected
+shift is reported and FAILs) and the labelled ego boxes (a swung trailer's own returns are dropped)."""
 
 import tempfile
 import unittest
@@ -28,12 +28,16 @@ from unittest import mock
 import numpy as np
 
 from click.testing import CliRunner
+from upath import UPath
 
 from tools.data_converter.cli import cli
 from tools.data_converter.truckdrive import checks
 from tools.data_converter.truckdrive.checks import (
     OUSTER_DELTAS_MS,
+    OUSTER_EGO_LABEL_TOL_US,
+    OUSTER_EGO_PAD_M,
     OUSTER_RESIDUAL_CAP_M,
+    EgoLabels,
     RigPoses,
     VerticalPlanes,
     batch_cell_passes,
@@ -47,7 +51,7 @@ from tools.data_converter.truckdrive.checks import (
     vertical_facing,
 )
 from tools.data_converter.truckdrive.converter import TruckDriveConverter4, TruckDriveConverter4Config
-from tools.data_converter.truckdrive.synthetic_scene import make_scene, plates
+from tools.data_converter.truckdrive.synthetic_scene import SWUNG_TRAILER_LWH, make_scene, plates
 from tools.data_converter.truckdrive.utils import OUSTER3
 
 
@@ -185,22 +189,30 @@ class TestFailClosed(unittest.TestCase):
 
 
 class TestSyntheticClip(unittest.TestCase):
-    """A converted synthetic scene (old layout: velodyne rig, every sensor) with plates beside the route"""
+    """A converted synthetic scene (old layout: velodyne rig, every sensor) with plates beside the route, and the same
+    scene with its trailer swung 40 deg out of the fixed truck box, whose sides the Aeva and the Ousters see"""
 
     @classmethod
-    def setUpClass(cls) -> None:
-        cls._tmp = tempfile.TemporaryDirectory(prefix="td_checks_")
-        root = Path(cls._tmp.name) / "raw"
-        cls.out = Path(cls._tmp.name) / "old"
-        make_scene(root, "scene_28_990", n_label_instants=20, structures=True, speed_mps=30.0)
+    def _convert(cls, name: str, **scene: Any) -> str:
+        root = Path(cls._tmp.name) / f"raw_{name}"
+        out = Path(cls._tmp.name) / f"old_{name}"
+        make_scene(root, "scene_28_990", n_label_instants=20, structures=True, speed_mps=30.0, **scene)
         config = TruckDriveConverter4Config(
-            root_dir=str(root), output_dir=str(cls.out), no_cameras=False, camera_ids=None, no_lidars=False,
+            root_dir=str(root), output_dir=str(out), no_cameras=False, camera_ids=None, no_lidars=False,
             lidar_ids=None, no_radars=True, radar_ids=None, verbose=False, debug=False, debug_port=5678,
             sequence_ids=("scene_28_990",), store_type="itar", zarr_format=2, sensor_set="all",
             min_labelled_seconds=1.0, rig_origin="source", invalid_masks=False,
         )  # fmt: skip
         TruckDriveConverter4.convert(config)
-        cls.meta = str(cls.out / "scene_28_990" / "scene_28_990.json")
+        return str(out / "scene_28_990" / "scene_28_990.json")
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmp = tempfile.TemporaryDirectory(prefix="td_checks_")
+        cls.meta = cls._convert("base")
+        cls.meta_swung = cls._convert("swung", trailer_swing_deg=40.0, trailer_returns=True)
+        cls.raw = str(Path(cls._tmp.name) / "raw_base")
+        cls.raw_swung = str(Path(cls._tmp.name) / "raw_swung")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -232,6 +244,55 @@ class TestSyntheticClip(unittest.TestCase):
             self.assertEqual(int(values["best_delta_ms"]), -injected_ms)
             self.assertEqual(float(values["injected_ms"]), injected_ms)
             self.assertEqual(float(values["expected_best_ms"]), -injected_ms)
+
+    def test_ego_labels_from_raw(self):
+        """The labelled ego boxes per annotation file, padded, in the stored rig frame (here the velodyne frame)"""
+        labels = EgoLabels.from_raw(UPath(self.raw_swung) / "scene_28_990", np.eye(4))
+        self.assertEqual(len(labels), 3 + 20)  # 3 ego-only files before the labelled run
+        boxes = labels.at(int(labels.times_us[5]))
+        assert boxes is not None
+        self.assertEqual(boxes.shape, (2, 9))  # cab and trailer
+        trailer = boxes[int(np.argmax(boxes[:, 3]))]
+        np.testing.assert_allclose(trailer[3:6], np.add(SWUNG_TRAILER_LWH, OUSTER_EGO_PAD_M), atol=1e-5)
+        self.assertAlmostEqual(float(trailer[8]), float(np.radians(40.0)), places=5)
+        first = int(labels.times_us[0])
+        self.assertIsNotNone(labels.at(first - OUSTER_EGO_LABEL_TOL_US))
+        self.assertIsNone(labels.at(first - OUSTER_EGO_LABEL_TOL_US - 1))  # too far from any label: fixed box only
+        self.assertIsNone(EgoLabels([], []).at(first))
+
+    def test_labelled_ego_boxes_drop_a_swung_trailer(self):
+        """R2-M3 option 3: a trailer swung 40 deg lies outside the fixed truck box, so with the box alone the check
+        scores the trailer's own sides; with the raw ego labels it drops them and measures exactly what it measures
+        without them"""
+        base = ouster_clip_curves(self.meta, n_frames=4)
+        fixed_box = ouster_clip_curves(self.meta_swung, n_frames=4)
+        labelled = ouster_clip_curves(self.meta_swung, n_frames=4, raw_root=self.raw_swung)
+
+        def total(res: Dict[str, Any], key: str) -> int:
+            return sum(rec["units"][u][key] for rec in res["instants"] for u in OUSTER3)
+
+        self.assertGreater(total(fixed_box, "selected"), total(base, "selected"))
+        self.assertTrue(
+            any(not np.allclose(fixed_box["units"][u]["curve"], base["units"][u]["curve"]) for u in OUSTER3)
+        )
+        self.assertEqual(total(labelled, "selected"), total(base, "selected"))
+        self.assertEqual(total(labelled, "ego_dropped"), total(fixed_box, "selected") - total(base, "selected"))
+        for unit in OUSTER3:
+            np.testing.assert_allclose(labelled["units"][unit]["curve"], base["units"][unit]["curve"], rtol=1e-9)
+        self.assertEqual((labelled["ego_labels"], labelled["ego_instants"]), (23, 4))
+        self.assertTrue(all(rec["ego_boxes"] == 2 for rec in labelled["instants"]))
+        # the straight trailer of the base scene lies inside the fixed box: its labels drop nothing more
+        base_labelled = ouster_clip_curves(self.meta, n_frames=4, raw_root=self.raw)
+        self.assertEqual(total(base_labelled, "ego_dropped"), 0)
+        for unit in OUSTER3:
+            np.testing.assert_allclose(base_labelled["units"][unit]["curve"], base["units"][unit]["curve"], rtol=1e-12)
+        # the report names the instants with ego labels and lists the boxes and dropped returns per instant
+        report = ouster_report([labelled], list(OUSTER3))
+        self.assertIn("ego labels at 4 of 4 instants (23 annotation files)", report["clips"][1])
+        header = report["instants"][0].split("\t")
+        rows = [dict(zip(header, line.split("\t"))) for line in report["instants"][1:]]
+        self.assertTrue(all(r["ego_boxes"] == "2" for r in rows))
+        self.assertEqual(sum(int(r["ego_dropped"]) for r in rows), total(labelled, "ego_dropped"))
 
     def test_slow_clip_is_not_measured_and_fails_closed(self):
         report = ouster_check([self.meta], 0, 1, 4, min_speed_m_s=100.0)

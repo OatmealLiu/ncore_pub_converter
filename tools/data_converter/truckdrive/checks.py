@@ -31,8 +31,11 @@ and scored point-to-plane against the vertical planes of the Aeva snapshot cloud
 snapshots at the file timestamp, TD-R12):
 
 - the returns are selected by the unit's own sweep geometry (planar patches, normal horizontal and facing along
-  track), outside the truck (``EGO_RIG_BOX_VELODYNE``: the old clips hold no ego tracks) and outside padded vehicle
-  boxes, so the selection is the same at every delta; returns that meet no vertical plane at any delta are dropped;
+  track), outside the truck and outside padded vehicle boxes, so the selection is the same at every delta; returns
+  that meet no vertical plane at any delta are dropped. The truck is ``EGO_RIG_BOX_VELODYNE`` (the old clips hold no
+  ego tracks) and, with ``--raw-root``, also the labelled ego cab / trailer boxes of the raw annotation file nearest
+  the instant (within 250 ms, padded by 0.5 m), which follow a trailer swung out in a turn (user decision
+  2026-11-06, R2-M3 option 3);
 - the residual of a return is its distance to the plane of the nearest vertical-plane Aeva point within 1 m, capped
   at 0.5 m; an instant counts with >= 30 such returns, a clip-unit is measured with >= 3 instants;
 - clip-unit: FAIL if r(-100 ms) < r(0), or if the best delta (-150 ... +150 ms) lies outside +-20 ms with a contrast
@@ -45,13 +48,14 @@ snapshots at the file timestamp, TD-R12):
   a best delta of -MS and FAIL).
 
 Outputs (``--out-tsv OUT``): ``OUT`` per clip and unit (status, instants, best delta, contrast, the curve),
-``OUT.clips.tsv`` per clip (verdict), ``OUT.summary.tsv`` per unit and batch, ``OUT.instants.tsv`` the per-instant
-curves. The command exits 1 when anything FAILs or is not measured without a waiver.
+``OUT.clips.tsv`` per clip (verdict; with ``--raw-root`` the instants with ego labels), ``OUT.summary.tsv`` per unit
+and batch, ``OUT.instants.tsv`` the per-instant curves (with the ego boxes used and the selected returns they
+dropped). The command exits 1 when anything FAILs or is not measured without a waiver.
 
     bazel run //tools/data_converter/truckdrive -- --output-dir CHK truckdrive-timing-check OLD_ROOT \\
         --sequence-list $PWD/tools/data_converter/truckdrive/ego_labelled_scenes.txt --out-tsv CHK/timing.tsv
     bazel run //tools/data_converter/truckdrive -- --output-dir CHK truckdrive-timing-check OLD_ROOT --mode ouster \\
-        --sequence-list SELECTED_SCENES.txt --out-tsv CHK/ouster.tsv --workers 16
+        --raw-root RAW_ROOT --sequence-list SELECTED_SCENES.txt --out-tsv CHK/ouster.tsv --workers 16
 """
 
 from __future__ import annotations
@@ -75,12 +79,16 @@ from ncore.impl.data.v4.compat import SequenceLoaderV4
 from ncore.impl.data.v4.components import LidarSensorComponent, PosesComponent, SequenceComponentGroupsReader
 from tools.data_converter.cli import cli
 from tools.data_converter.converter_utils import read_sequence_list
+from tools.data_converter.truckdrive.converter import plan_scene
 from tools.data_converter.truckdrive.utils import (
     BOX_TIME_LAG_US,
+    EGO_CLASSES,
     EGO_RIG_BOX_VELODYNE,
     OUSTER3,
     OUSTER_BATCH_WAIVERS,
     OUSTER_CLIP_WAIVERS,
+    SceneArchive,
+    dedupe_ego_boxes,
 )
 
 
@@ -120,6 +128,8 @@ OUSTER_PATCH_SPREAD = 0.25  # ... and the middle one >= 0.25 x the largest (a su
 OUSTER_VERTICAL_MAX_UP = 0.3  # vertical surface: |normal . up| < 0.3
 OUSTER_FACING_MIN = 0.5  # facing along track: |normal . travel direction| > 0.5
 OUSTER_VEHICLE_PAD_M = (3.0, 1.0, 1.0)  # vehicle boxes (moving objects) padded by this (l, w, h)
+OUSTER_EGO_PAD_M = (1.0, 1.0, 1.0)  # labelled ego cab / trailer boxes (--raw-root) padded by this (l, w, h)
+OUSTER_EGO_LABEL_TOL_US = 250_000  # an instant takes the ego boxes of the nearest annotation file within this
 OUSTER_FRAME_SLACK_US = 20_000  # the instant lies within the sweep window +- this
 STATIC_BOX_CLASSES = ("traffic_sign", "road_obstruction")
 
@@ -390,15 +400,21 @@ def clip_unit_failures(j: Mapping[str, Any]) -> List[str]:
     return reasons
 
 
-def _self_box_in_rig(meta: Mapping[str, Any]) -> np.ndarray:
-    """EGO_RIG_BOX_VELODYNE as min / max corners [2, 3] in the stored rig frame (the velodyne frame, moved by the
-    sequence's ``rig_origin`` where it has one)"""
-    lo, hi = (np.asarray(v, dtype=np.float64) for v in EGO_RIG_BOX_VELODYNE)
+def _rig_from_velodyne(meta: Mapping[str, Any]) -> np.ndarray:
+    """velodyne -> stored rig frame [4, 4]: the inverse of the sequence's ``rig_origin`` ``T_rig_source`` (identity
+    without one, as in the old clips)"""
     rig_origin = meta.get("rig_origin")
     T = np.eye(4)
     if isinstance(rig_origin, Mapping) and rig_origin.get("T_rig_source") is not None:
         T = np.asarray(rig_origin["T_rig_source"], dtype=np.float64).reshape(4, 4)  # rig -> velodyne
-    T_rig_velodyne = np.asarray(se3_inverse(T), dtype=np.float64).reshape(4, 4)
+    return np.asarray(se3_inverse(T), dtype=np.float64).reshape(4, 4)
+
+
+def _self_box_in_rig(meta: Mapping[str, Any]) -> np.ndarray:
+    """EGO_RIG_BOX_VELODYNE as min / max corners [2, 3] in the stored rig frame (the velodyne frame, moved by the
+    sequence's ``rig_origin`` where it has one)"""
+    lo, hi = (np.asarray(v, dtype=np.float64) for v in EGO_RIG_BOX_VELODYNE)
+    T_rig_velodyne = _rig_from_velodyne(meta)
     corners = np.array([[x, y, z] for x in (lo[0], hi[0]) for y in (lo[1], hi[1]) for z in (lo[2], hi[2])])
     c = corners @ T_rig_velodyne[:3, :3].T + T_rig_velodyne[:3, 3]
     return np.stack([c.min(axis=0), c.max(axis=0)])
@@ -408,6 +424,49 @@ def _inside_box(p: np.ndarray, box: np.ndarray) -> np.ndarray:
     return np.all((p >= box[0]) & (p <= box[1]), axis=1)
 
 
+class EgoLabels:
+    """The labelled ego cab / trailer boxes of a raw scene, per annotation file, padded by OUSTER_EGO_PAD_M and in the
+    stored rig frame. Unlike EGO_RIG_BOX_VELODYNE they follow a trailer that swings out in a turn (round-2 review
+    R2-M3 option 3, user decision 2026-11-06)."""
+
+    def __init__(self, times_us: Sequence[int], boxes: Sequence[np.ndarray]) -> None:
+        order = np.argsort(np.asarray(times_us, dtype=np.int64), kind="stable")
+        self.times_us = np.asarray(times_us, dtype=np.int64)[order]
+        self.boxes = [np.asarray(boxes[i], dtype=np.float64).reshape(-1, 9) for i in order]
+
+    @classmethod
+    def from_raw(cls, scene_dir: UPath, T_rig_velodyne: np.ndarray) -> "EgoLabels":
+        """From the scene's annotation files, at the converter's box times (Aeva timestamp minus the box time lag);
+        at most one box per ego class and file (``dedupe_ego_boxes``)"""
+        archive = SceneArchive(scene_dir)
+        try:
+            plan = plan_scene(archive, scene_dir.name, keep_ego=True, trim_to_labels=False)
+        finally:
+            archive.close()
+        frames, _ = dedupe_ego_boxes(plan.box_frames)
+        times: List[int] = []
+        boxes: List[np.ndarray] = []
+        for ts, frame in frames:
+            ego = [np.asarray(bbox, dtype=np.float64) for _, class_id, bbox in frame if class_id in EGO_CLASSES]
+            if ego:
+                padded = np.stack(ego)
+                padded[:, 3:6] += OUSTER_EGO_PAD_M
+                times.append(int(ts))
+                boxes.append(np.stack([transform_bbox(b, T_rig_velodyne) for b in padded]))
+        return cls(times, boxes)
+
+    def __len__(self) -> int:
+        return len(self.times_us)
+
+    def at(self, t_us: int) -> Optional[np.ndarray]:
+        """The boxes [k, 9] of the annotation file nearest ``t_us``; None when none lies within
+        OUSTER_EGO_LABEL_TOL_US"""
+        if not len(self.times_us):
+            return None
+        i = int(np.argmin(np.abs(self.times_us - int(t_us))))
+        return self.boxes[i] if abs(int(self.times_us[i]) - int(t_us)) <= OUSTER_EGO_LABEL_TOL_US else None
+
+
 def ouster_clip_curves(
     meta_path: str,
     n_frames: int = OUSTER_FRAMES,
@@ -415,11 +474,13 @@ def ouster_clip_curves(
     units: Optional[Sequence[str]] = None,
     instants_us: Optional[Sequence[int]] = None,
     min_speed_m_s: float = OUSTER_MIN_SPEED_M_S,
+    raw_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Per instant and Ouster unit of a clip: the mean capped residual of the unit's selected returns against the
     vertical planes of the Aeva snapshot cloud for each shift in OUSTER_DELTAS_MS, and per unit the mean curve of its
     usable instants. ``inject_us`` (unit -> us) is added to a unit's per-point times first; ``instants_us`` picks the
-    Aeva frames nearest these times instead of the moving ones."""
+    Aeva frames nearest these times instead of the moving ones; with ``raw_root`` the labelled ego boxes of the raw
+    scene (``EgoLabels``) are dropped too."""
     reader = SequenceComponentGroupsReader([UPath(meta_path)])
     loader = SequenceLoaderV4(reader, "default")
     meta = dict(loader.generic_meta_data)
@@ -430,6 +491,8 @@ def ouster_clip_curves(
         "candidates": 0,
         "picked": 0,
         "speed_m_s": None,
+        "ego_labels": None,  # annotation files with ego boxes (raw_root), None: fixed box only
+        "ego_instants": 0,  # instants with ego boxes
         "instants": [],
         "units": {},
     }
@@ -450,6 +513,8 @@ def ouster_clip_curves(
         for lid in aeva + ousters
     }
     self_box = _self_box_in_rig(meta)
+    ego = EgoLabels.from_raw(UPath(raw_root) / str(loader.sequence_id), _rig_from_velodyne(meta)) if raw_root else None
+    out["ego_labels"] = None if ego is None else len(ego)
     ref = max(aeva, key=lambda lid: len(ends[lid]))
     out["speed_m_s"] = float(np.median([poses.speed(int(t))[0] for t in ends[ref]]))
     lo, hi = int(poses.ts[0]) + OUSTER_EDGE_US, int(poses.ts[-1]) - OUSTER_EDGE_US
@@ -498,6 +563,7 @@ def ouster_clip_curves(
         T_world_rig[:3, :3], T_world_rig[:3, 3] = R[0], p[0]
         up = T_world_rig[:3, 2]
         boxes = vehicle_boxes(t_a, np.asarray(se3_inverse(T_world_rig), dtype=np.float64).reshape(4, 4))
+        ego_boxes = ego.at(t_a) if ego is not None else None
         cloud = []
         for lid in aeva:
             i = np.flatnonzero(ends[lid] == t_a)
@@ -510,13 +576,22 @@ def ouster_clip_curves(
             T = T_rig_sensor[lid]
             p_rig = (d[keep] * r[keep, None]) @ T[:3, :3].T + T[:3, 3]
             drop = _inside_box(p_rig, self_box)
+            if ego_boxes is not None and len(p_rig):
+                drop |= is_within_3d_bboxes(p_rig, ego_boxes).any(axis=1)
             if boxes is not None and len(p_rig):
                 drop |= is_within_3d_bboxes(p_rig, boxes).any(axis=1)
             cloud.append(p_rig[~drop] @ T_world_rig[:3, :3].T + T_world_rig[:3, 3])  # snapshot at the file time
         if not cloud:
             continue
         planes = VerticalPlanes(np.concatenate(cloud), up, travel)
-        record: Dict[str, Any] = {"t_us": int(t_a), "speed_m_s": speed, "aeva_planes": len(planes), "units": {}}
+        record: Dict[str, Any] = {
+            "t_us": int(t_a),
+            "speed_m_s": speed,
+            "aeva_planes": len(planes),
+            "ego_boxes": 0 if ego_boxes is None else len(ego_boxes),
+            "units": {},
+        }
+        out["ego_instants"] += ego_boxes is not None
         for k_unit, lid in enumerate(ousters):
             s = sensors[lid]
             j = int(np.argmin(np.abs(ends[lid] - t_a)))
@@ -536,13 +611,18 @@ def ouster_clip_curves(
             _, normals, planar = surface_patches(local)
             sel = planar & vertical_facing(normals @ (T_world_rig[:3, :3] @ T[:3, :3]).T, up, travel)
             sel &= ~_inside_box(p_rig, self_box)
+            ego_dropped = 0  # selected returns outside the fixed box that lie on the labelled truck
+            if ego_boxes is not None and sel.any():
+                on_truck = is_within_3d_bboxes(p_rig[sel], ego_boxes).any(axis=1)
+                ego_dropped = int(on_truck.sum())
+                sel[sel] = ~on_truck
             if boxes is not None and sel.any():
                 sel[sel] = ~is_within_3d_bboxes(p_rig[sel], boxes).any(axis=1)
             idx = np.flatnonzero(sel)
             if len(idx) > OUSTER_MAX_POINTS:
                 rng = np.random.default_rng([seed, int(t_a) % (2**31), k_unit])
                 idx = np.sort(rng.choice(idx, OUSTER_MAX_POINTS, replace=False))
-            entry: Dict[str, Any] = {"selected": int(len(idx)), "points": 0}
+            entry: Dict[str, Any] = {"selected": int(len(idx)), "points": 0, "ego_dropped": ego_dropped}
             if len(idx) and len(planes):
                 res = shift_residuals(planes, poses, T, local[idx], t_pt[idx])
                 met = (res < OUSTER_RESIDUAL_CAP_M).any(axis=0)  # meets a vertical plane at some shift
@@ -594,10 +674,12 @@ def ouster_check(
     units: Optional[Sequence[str]] = None,
     instants_us: Optional[Sequence[int]] = None,
     min_speed_m_s: float = OUSTER_MIN_SPEED_M_S,
+    raw_root: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Ouster time-base check of every clip (or of the ``scenes_per_batch`` fastest per batch), fail closed: TSV
     lines per clip-unit (``units``), per clip (``clips``), per unit x batch (``summary``) and per instant
-    (``instants``), and ``failed`` (anything FAILing or not measured without a waiver)"""
+    (``instants``), and ``failed`` (anything FAILing or not measured without a waiver). ``raw_root``: drop the
+    labelled ego boxes of each clip's raw scene too."""
     chosen = list(metas)
     if scenes_per_batch > 0:
         with Pool(workers) as pool:
@@ -609,7 +691,7 @@ def ouster_check(
         chosen = [m for clips in by_batch.values() for _, m in sorted(clips, reverse=True)[:scenes_per_batch]]
     inject_us = {u: int(round(float(v) * 1000)) for u, v in (inject_ms or {}).items()}
     wanted = list(units) if units else list(OUSTER3)
-    jobs = [(m, n_frames, inject_us, wanted, instants_us, min_speed_m_s) for m in chosen]
+    jobs = [(m, n_frames, inject_us, wanted, instants_us, min_speed_m_s, raw_root) for m in chosen]
     if workers > 1 and len(jobs) > 1:
         with Pool(workers) as pool:
             results = pool.map(_safe_clip_curves, jobs)
@@ -638,7 +720,8 @@ def ouster_report(
     ]  # fmt: skip
     clip_lines = ["clip\tbatch\tverdict\tfailing_units\tnot_measured_units\tinstants\tnotes"]
     instant_lines = [
-        "\t".join(["clip", "batch", "unit", "t_us", "speed_m_s", "aeva_planes", "selected", "points", "usable"]
+        "\t".join(["clip", "batch", "unit", "t_us", "speed_m_s", "aeva_planes", "selected", "points", "usable",
+                   "ego_boxes", "ego_dropped"]
                   + [f"r{d:+d}" for d in deltas])
     ]  # fmt: skip
     cells: Dict[Tuple[str, str], List[Tuple[str, List[float], int, str]]] = defaultdict(list)
@@ -651,12 +734,18 @@ def ouster_report(
         notes: List[str] = []
         if res.get("error"):
             notes.append(f"error: {res['error']}")
+        if res.get("ego_labels") is not None:
+            notes.append(
+                f"ego labels at {res.get('ego_instants', 0)} of {len(res.get('instants', []))} instants "
+                f"({res['ego_labels']} annotation files)"
+            )
         for rec in res.get("instants", []):
             for unit, e in rec["units"].items():
                 instant_lines.append(
                     "\t".join(
                         [clip, batch, unit, str(rec["t_us"]), f"{rec['speed_m_s']:.2f}", str(rec["aeva_planes"]),
-                         str(e.get("selected", 0)), str(e.get("points", 0)), str("curve" in e)]
+                         str(e.get("selected", 0)), str(e.get("points", 0)), str("curve" in e),
+                         str(rec.get("ego_boxes", 0)), str(e.get("ego_dropped", 0))]
                         + [f"{v:.4f}" for v in e.get("curve", [])]
                     )
                 )  # fmt: skip
@@ -803,9 +892,16 @@ def _parse_inject(values: Sequence[str]) -> Dict[str, float]:
     default=None,
     help="ouster mode: comma-separated times [us]; the Aeva frames nearest them are the instants (no speed filter)",
 )
+@click.option(
+    "--raw-root",
+    type=str,
+    default=None,
+    help="ouster mode: raw TruckDrive root (scene folders); also drop the returns inside the labelled ego cab / "
+    "trailer boxes of the annotation file nearest each instant, so a trailer swung out in a turn is not scored",
+)
 def truckdrive_timing_check(
     paths, sequence_list, out_tsv, mode, scenes_per_batch, workers, ouster_frames, min_speed, inject, units,
-    instants_us,
+    instants_us, raw_root,
 ) -> None:  # fmt: skip
     """Aeva snapshot timing and label time, or the Ouster time base per clip, of converted clips."""
     logging.basicConfig(level=logging.WARNING)
@@ -835,6 +931,7 @@ def truckdrive_timing_check(
             units=unit_ids or None,
             instants_us=[int(v) for v in instants_us.split(",") if v.strip()] if instants_us else None,
             min_speed_m_s=min_speed,
+            raw_root=raw_root,
         )
         click.echo("\n".join(report["summary"]))
         click.echo("\n".join(report["clips"]))
