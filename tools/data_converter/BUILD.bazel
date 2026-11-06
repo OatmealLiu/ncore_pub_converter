@@ -57,6 +57,7 @@ pytest_test(
     name = "pytest_converter_utils",
     srcs = ["converter_utils_test.py"],
     args = ["--import-mode=importlib"],
+    data = ["//:.gitignore"],
     python_versions = ["3.11"],
     deps = [
         ":pylib_converter_utils",
@@ -175,11 +176,13 @@ py_library(
 )
 
 # End-to-end smoke test: convert one known sequence per dataset, then validate it
-py_binary(
-    name = "smoke_test",
+py_library(
+    name = "pylib_smoke_test",
     srcs = ["smoke_test.py"],
-    data = ["//tools/data_converter/truckdrive:convert_args_ncorev2.txt"],
-    main = "smoke_test.py",
+    data = [
+        "//tools/data_converter/cadc:convert_args_ncorev2.txt",
+        "//tools/data_converter/truckdrive:convert_args_ncorev2.txt",
+    ],
     deps = [
         ":pylib_cli",
         ":pylib_validate_sequence",
@@ -187,12 +190,30 @@ py_binary(
         "//tools/data_converter/aimotive:pylib",
         "//tools/data_converter/argoverse2:pylib",
         "//tools/data_converter/cadc:pylib",
+        "//tools/data_converter/cadc_clear:pylib",
         "//tools/data_converter/kitti360:pylib",
         "//tools/data_converter/lyft:pylib",
         "//tools/data_converter/once:pylib",
         "//tools/data_converter/pandaset:pylib",
         "//tools/data_converter/truckdrive:pylib",
         requirement("click"),
+        requirement("universal_pathlib"),
+    ],
+)
+
+py_binary(
+    name = "smoke_test",
+    srcs = ["smoke_test.py"],
+    main = "smoke_test.py",
+    deps = [":pylib_smoke_test"],
+)
+
+pytest_test(
+    name = "pytest_smoke_test",
+    srcs = ["smoke_test_test.py"],
+    python_versions = ["3.11"],
+    deps = [
+        ":pylib_smoke_test",
         requirement("universal_pathlib"),
     ],
 )

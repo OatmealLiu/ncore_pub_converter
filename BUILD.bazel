@@ -19,6 +19,9 @@ exports_files(["pyproject.toml"])
 # Used by the release notes test
 exports_files([".cog.toml"])
 
+# Used by the converter provenance test (ignored local folders must not make the stamp dirty)
+exports_files([".gitignore"])
+
 # Formatting target aliases for convenience
 alias(
     name = "format",

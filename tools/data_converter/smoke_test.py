@@ -30,7 +30,7 @@ import time
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import click
 
@@ -40,6 +40,7 @@ from upath import UPath
 from tools.data_converter.aimotive.converter import aimotive_v4  # noqa: F401
 from tools.data_converter.argoverse2.converter import argoverse2_v4  # noqa: F401
 from tools.data_converter.cadc.converter import cadc_v4  # noqa: F401
+from tools.data_converter.cadc_clear.converter import cadc_clear_v4  # noqa: F401
 from tools.data_converter.cli import cli
 from tools.data_converter.kitti360.converter import kitti360_v4  # noqa: F401
 from tools.data_converter.lyft.converter import lyft_v4  # noqa: F401
@@ -94,8 +95,50 @@ SMOKE_CASES: Dict[str, SmokeCase] = {
         ("--split", "val", "--log-id", "02678d04-cc9f-3148-9f95-1ba66347dff9"),
         require_metadata=True,
     ),
+    # the production configuration (3.3 Hz labelled release): a moving 2019 drive, a 2018 drive and a 2019 drive
     "cadc": SmokeCase(
-        "cadc/cadcd", "cadc-v4", "2019_02_27_0047", ("--sequence-id", "2019_02_27_0047"), require_metadata=True
+        "cadc/cadcd",
+        "cadc-v4",
+        "2019_02_27_0047",
+        ("--sequence-id", "2019_02_27_0047"),
+        require_metadata=True,
+        args_file="cadc/convert_args_ncorev2.txt",
+        expected_sensors=9,
+    ),
+    "cadc_2018": SmokeCase(
+        "cadc/cadcd",
+        "cadc-v4",
+        "2018_03_07_0007",
+        ("--sequence-id", "2018_03_07_0007"),
+        require_metadata=True,
+        args_file="cadc/convert_args_ncorev2.txt",
+        expected_sensors=9,
+    ),
+    "cadc_0078": SmokeCase(
+        "cadc/cadcd",
+        "cadc-v4",
+        "2019_02_27_0078",
+        ("--sequence-id", "2019_02_27_0078"),
+        require_metadata=True,
+        args_file="cadc/convert_args_ncorev2.txt",
+        expected_sensors=9,
+    ),
+    # CADC-clear (CADC+ release, validation split): a 10 Hz and a 3.3 Hz drive
+    "cadc_clear": SmokeCase(
+        "cadc_raw/cadc_clear",
+        "cadc-clear-v4",
+        "2018_02_22_0022",
+        ("--sequence-id", "2018_02_22_0022"),
+        require_metadata=True,
+        expected_sensors=9,
+    ),
+    "cadc_clear_300ms": SmokeCase(
+        "cadc_raw/cadc_clear",
+        "cadc-clear-v4",
+        "2018_03_21_0062",
+        ("--sequence-id", "2018_03_21_0062"),
+        require_metadata=True,
+        expected_sensors=9,
     ),
     # the 10 Hz raw streams of the same drive (needs <drive>/raw; skipped otherwise)
     "cadc_raw10hz": SmokeCase(
@@ -169,6 +212,11 @@ def sensor_count(meta: UPath) -> int:
 
     loader = SequenceLoaderV4(SequenceComponentGroupsReader([meta]), "default")
     return len(loader.camera_ids) + len(loader.lidar_ids) + len(loader.radar_ids)
+
+
+def stale_outputs(output_root: UPath, datasets: Sequence[str]) -> List[str]:
+    """Datasets whose output folder under ``output_root`` already exists and is not empty"""
+    return [d for d in datasets if (output_root / d).exists() and any((output_root / d).iterdir())]
 
 
 @dataclass
@@ -252,8 +300,13 @@ def main(
     data_root: str, output_dir: str, datasets: Tuple[str, ...], frames_per_sensor: int, overlay_dir: Optional[str]
 ):
     """Convert one known sequence per dataset and validate the output."""
+    selected = list(datasets or sorted(SMOKE_CASES))
+    # converters skip sequences already converted, so old output would be validated again (round-1 F5)
+    stale = stale_outputs(UPath(output_dir), selected)
+    if stale:
+        raise click.UsageError(f"--output-dir already holds output of {stale}: use a new, empty folder")
     results: List[SmokeResult] = []
-    for dataset in datasets or sorted(SMOKE_CASES):
+    for dataset in selected:
         click.echo(f"### {dataset}")
         result = run_case(
             dataset, SMOKE_CASES[dataset], UPath(data_root), UPath(output_dir), frames_per_sensor, overlay_dir

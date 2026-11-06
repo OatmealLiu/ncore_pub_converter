@@ -109,7 +109,8 @@ def public_converter_options(f):
         type=click.Choice(["none", "dataset"]),
         default="none",
         show_default=True,
-        help="Write the NCore 'vehicle-bbox' sequence meta from the verified vehicle entry of rig_origin.json",
+        help="Reserved: 'dataset' would write the 'vehicle-bbox' sequence meta from a verified vehicle entry of "
+        "rig_origin.json; no dataset has one yet, so 'dataset' is refused",
     )(f)
     f = click.option(
         "--rig-origin-offset-m",

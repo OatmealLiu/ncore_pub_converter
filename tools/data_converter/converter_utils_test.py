@@ -490,7 +490,7 @@ class TestFrameAccounting(unittest.TestCase):
         with self.assertRaises(ValueError):
             acc.drop("no_such_reason")
         acc.keep()
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):  # an exception, not an assert: python -O keeps it
             acc.to_meta()
         self.assertEqual(FRAME_DROP_REASONS["duplicate_image"], "duplicate")
         self.assertEqual(FRAME_DROP_REASONS["repeated_timestamp"], "lost")
@@ -579,10 +579,29 @@ class TestProvenance(unittest.TestCase):
             subprocess.run(["git", "-C", str(no_repo), "commit", "-q", "-m", "m"], check=True, env=env_vars)
             state = source_git_state("", Path(tmp) / "missing.json", no_repo)
             self.assertEqual((state["git_source"], len(state["git_commit"]), state["git_dirty"]), ("git", 40, False))
-            # an untracked file makes the tree dirty (M6)
-            (no_repo / "new_file.json").write_text("{}")
+            # a stray file in an ignored local folder (the repository's .gitignore) leaves the tree clean (R2-M6)
+            gitignore = Path(__file__).parents[2] / ".gitignore"
+            (no_repo / ".gitignore").write_text(gitignore.read_text())
+            subprocess.run(["git", "-C", str(no_repo), "add", ".gitignore"], check=True, env=env_vars)
+            subprocess.run(["git", "-C", str(no_repo), "commit", "-q", "-m", "ignore"], check=True, env=env_vars)
+            for folder in (".claude", ".venv", ".worktrees", "modules"):
+                (no_repo / folder).mkdir()
+                (no_repo / folder / "stray.json").write_text("{}")
+            state = source_git_state("", Path(tmp) / "missing.json", no_repo)
+            self.assertEqual((state["git_dirty"], state["git_untracked_files"]), (False, 0))
+            # an untracked file makes the tree dirty (M6) and is named (R2-M6)
+            (no_repo / "sub").mkdir()
+            (no_repo / "sub" / "new_file.json").write_text("{}")
             state = source_git_state("", Path(tmp) / "missing.json", no_repo)
             self.assertEqual((state["git_dirty"], state["git_untracked_files"]), (True, 1))
+            self.assertEqual(state["git_untracked_names"], ["sub/new_file.json"])
+            # the ORD stamp path records the count and the names too
+            stamp.write_text(
+                json.dumps({"git_commit": "c" * 40, "git_dirty": True, "git_untracked_files": 2,
+                            "git_untracked_names": ["a.py", "b/c.py"]})
+            )  # fmt: skip
+            state = source_git_state("", stamp, no_repo)
+            self.assertEqual((state["git_untracked_files"], state["git_untracked_names"]), (2, ["a.py", "b/c.py"]))
 
 
 if __name__ == "__main__":

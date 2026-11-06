@@ -127,7 +127,8 @@ sequence through `SequenceLoaderV4` (the consumer-facing API) and reports PASS /
   the camera resolution, in mode `L` (0 / 255) or `1`.
 - **Rig origin** (`rig_road_height`): a road plane fitted to the ground returns 4-15 m around the rig in 12 frames
   (capture-time points of all lidars) must pass through the rig origin: |z| above 0.15 m warns, above 0.25 m fails
-  (with a plane in at least 5 frames); a road tilted more than 2.5 deg against rig z warns.
+  (with a plane in at least 5 frames); a road tilted more than 2.5 deg against rig z warns, and so does an unstable
+  fit (per-frame road heights spread more than 0.30 m between p10 and p90, e.g. snowbanks caught by the fit).
 - **Frames**: `camera_frames:<id>` checks the camera's `frame_accounting` against the store and fails when less
   than 95 % of the distinct in-window source frames were kept (warns on any loss, and when more than 5 % of the
   source frames are copies); `lidar_timing:<id>` compares the per-ray time spread with the declared
@@ -135,9 +136,14 @@ sequence through `SequenceLoaderV4` (the consumer-facing API) and reports PASS /
 - **Labels**: `static_object_drift` (tracks of the declared `static_classes`, else sign / cone / pole ... class
   names, must stay in place in the world: a median drift above 1 m over at least 5 tracks fails; the same numbers
   for the boxes within 60 m of the rig are reported alongside);
-  `cuboid_floor_vs_road` (the floors of vehicle boxes within 20 m sit on the road under them: within 0.15 m
-  passes, beyond 0.30 m fails); `label_coverage` (a sequence trimmed to its labels, `label_window`, is labelled
-  from start to end without gaps); track ids, box dimensions and heading against motion.
+  `cuboid_floor_vs_road` (the floors of vehicle boxes within 20 m sit on the ground around them: the 10th-percentile
+  height of the LiDAR returns 0.3-1.5 m outside each box footprint at up to 12 sampled frames, or the rig's road plane
+  when fewer than 10 boxes have such returns; within 0.15 m passes, beyond 0.30 m fails: cars parked above or below
+  the road, e.g. on a raised verge, do not sit on the rig's road plane); `label_coverage` (a sequence trimmed to its labels, `label_window`, is labelled
+  from start to end without gaps); `cuboid_track_time` (in the order the converter stored them, every track's
+  stamps strictly increase: converters store observations in time order); `cuboid_track_motion` (independent of the
+  storage order: consecutive boxes of a track less than 20 ms apart that moved more than 0.1 m, or implying more
+  than 60 m/s, warn); track ids, box dimensions and heading against motion.
 - **Metadata** (`metadata`): the converter provenance and `rig_origin` are present and consistent.
   `--require-metadata` turns missing provenance, `rig_origin`, `frame_accounting` or `per_point_time` into FAIL;
   the 2.0 conversions are validated with it.
@@ -149,7 +155,9 @@ bazel run //tools/data_converter:validate_sequence -- /path/to/output/pandaset \
 ```
 
 `--overlay-dir` writes one lidar-to-camera overlay per camera for a quick visual review. The process exits
-non-zero if any check fails.
+non-zero if any check fails. A converter can declare validator failures it knows to be false for a sequence in the
+sequence meta `known_validator_fails` (check name -> reason; CADC's two snowbank drives for `rig_road_height`): such a
+FAIL is reported as `KNOWN_FAIL`, counted apart in the summary and does not set the exit code.
 
 ## Rig Origin Measurement and Conversion Comparison
 
@@ -163,34 +171,50 @@ measures the height of an anchor point (TruckDrive's `base_link`) above the road
 bazel run //tools/data_converter:measure_rig_origin -- /path/to/old/pandaset --json-out road.json [--nominal-m 0.33]
 ```
 
-`compare_sequences.py` compares two conversions of one sequence (e.g. before and after the re-origin): sensor
-and cuboid poses in `world_global`, sampled lidar and camera data, the offset implied by the extrinsics against
-the recorded `rig_origin`, sensor ids and camera timestamps (`--partial` for a new sequence that covers part of
-the old one, such as a KITTI-360 segment). It exits 1 above `--tol-m` / `--tol-deg` or on any data difference.
+`compare_sequences.py` compares two conversions of one sequence (e.g. before and after the re-origin), OLD vs NEW:
+sequence and sensor ids, the sequence interval, per sensor the frames (matched by their END timestamps), the
+`world_global` poses at every matched frame, the intrinsics / LiDAR model, the offset implied by the extrinsics
+against the recorded `rig_origin` and the data of `--data-frames` (>= 1) sampled frames (image bytes; ray
+directions, distances, points, per-ray times, intensities), and the cuboids (counts, classes, sizes, `world_global`
+poses). Every difference is reported with its magnitude, and the tool exits 1 on any problem: beyond `--tol-m` /
+`--tol-deg`, no common sensor or frame, a sensor without frames, lost or added frames or boxes. `--partial` takes a
+NEW sequence that covers part of OLD (a KITTI-360 segment of an old whole-drive conversion); `--removed-sensor
+PATTERN` (repeatable, fnmatch) names the OLD sensors NEW may lack; `--intended NAME` declares a change and relaxes
+exactly that item: `capture_stamps` (boxes re-stamped to capture times, paired per track by pose within
+`--cuboid-time-tol-us`), `sweep_period` (LiDAR windows moved by up to 5 ms), `bridged_gaps` / `pose_extension`
+(poses inside NEW's declared bridged gaps / extrapolated spans within 2 cm / 0.1 deg; windows bounded to the
+declared span plus the 60 ms camera lead), `deskew_rounding` (each ray within 1e-3 deg or 1e-4 m), `ego_tracks`
+(NEW-only `ego_*` tracks) and `ouster_time_shift`.
 
 ```bash
-bazel run //tools/data_converter:compare_sequences -- OLD/seq/seq.json NEW/seq/seq.json [--frames 10]
+bazel run //tools/data_converter:compare_sequences -- OLD/seq/seq.json NEW/seq/seq.json \
+    [--intended capture_stamps] [--removed-sensor 'radar_*'] [--data-frames 10] [--json-out report.json]
 ```
 
 ## Smoke Test
 
 `smoke_test.py` converts one known sequence per dataset (PandaSet, aiMotive, Lyft, ONCE, KITTI-360 (a 60-frame
-segment), TruckDrive, CADC, Argoverse 2) and validates the result. `--data-root` follows the raw-dataset layout
-(`<root>/pandaset/001`, `<root>/kitti360/KITTI-360`, `<root>/TruckDrive/TruckDrive`, `<root>/cadc/cadcd`, `<root>/argoverse/sensor`, ...),
-which is shared by the full raw copies and by small local copies of the same sequences; datasets without an
-input folder are skipped. The re-origined datasets are validated with `--require-metadata`. Further cases:
-`pandaset_054` (sparse cameras), `cadc_raw10hz` (the 10 Hz raw streams; skipped without the raw release),
-`truckdrive` (a 15-camera scene with the 2.0 arguments, which must have exactly 18 sensors) and
-`truckdrive_skip` (a scene with a camera without frames, which must be skipped with a done marker).
+segment), TruckDrive, CADC, CADC-clear, Argoverse 2) and validates the result. `--data-root` follows the raw-dataset
+layout (`<root>/pandaset/001`, `<root>/kitti360/KITTI-360`, `<root>/TruckDrive/TruckDrive`, `<root>/cadc/cadcd`,
+`<root>/cadc_raw/cadc_clear`, `<root>/argoverse/sensor`, ...), which is shared by the full raw copies and by small
+local copies of the same sequences; datasets without an input folder are skipped. The re-origined datasets are
+validated with `--require-metadata`, and cases with an args file run the production arguments. Further cases:
+`pandaset_054` (sparse cameras); `cadc_2018` and `cadc_0078` (more CADC drives) and `cadc_raw10hz` (the unused 10 Hz
+raw mode; skipped without the raw release); `cadc_clear_300ms` (a 3.3 Hz CADC-clear drive); `truckdrive` and
+`truckdrive_44_6` (the 2.0 arguments: exactly 21 sensors, both ego labels; 10 Hz and 5 Hz labels); `truckdrive_skip`
+and `truckdrive_skip_ego` (scenes that must be skipped with `sensor_coverage` / `ego_labels_incomplete`). The output
+folder of a selected case must not hold earlier output (converters skip what exists, so stale output would be
+validated again): use a new, empty `--output-dir`.
 
 ```bash
 bazel run //tools/data_converter:smoke_test -- \
     --data-root /path/to/raw --output-dir /path/to/smoke_tests [--dataset pandaset ...] [--overlay-dir DIR]
 ```
 
-Unit tests of the validator and the shared converter helpers run without data (`compare_sequences` is exercised
-by each re-origined dataset's `test_pose_invariance_to_rig_origin`):
+Unit tests of the validator, the compare tool, the smoke harness and the shared converter helpers run without data
+(`compare_sequences` is also exercised by each re-origined dataset's `test_pose_invariance_to_rig_origin`):
 
 ```bash
-bazel test //tools/data_converter:pytest_validate_sequence_3_11 //tools/data_converter:pytest_converter_utils_3_11
+bazel test //tools/data_converter:pytest_validate_sequence_3_11 //tools/data_converter:pytest_converter_utils_3_11 \
+    //tools/data_converter:pytest_compare_sequences_3_11 //tools/data_converter:pytest_smoke_test_3_11
 ```

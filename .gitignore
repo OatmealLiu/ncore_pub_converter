@@ -16,6 +16,12 @@ bazel-*
 *.swp
 *.swo
 
+# local tool and environment folders: one stray file there would make every provenance stamp dirty
+.claude/
+.venv/
+.worktrees/
+modules/
+
 # local scratch folders (also in .bazelignore)
 tmp_outputs/*
 tmp_scripts/*

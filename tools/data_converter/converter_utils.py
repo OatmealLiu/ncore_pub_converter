@@ -712,10 +712,11 @@ class FrameAccounting:
     def to_meta(self) -> Dict[str, Any]:
         if self.source_frames < 0 or self.in_window < 0:
             raise ValueError(f"negative frame counts: source {self.source_frames}, in_window {self.in_window}")
-        assert self.kept + self.duplicates + self.lost == self.in_window, (
-            f"frame accounting does not add up: kept {self.kept} + duplicates {self.duplicates} + lost {self.lost} "
-            f"!= in_window {self.in_window} (source {self.source_frames}, dropped {self.dropped})"
-        )
+        if self.kept + self.duplicates + self.lost != self.in_window:  # an exception, not an assert (python -O)
+            raise ValueError(
+                f"frame accounting does not add up: kept {self.kept} + duplicates {self.duplicates} + lost {self.lost} "
+                f"!= in_window {self.in_window} (source {self.source_frames}, dropped {self.dropped})"
+            )
         return {
             "source_frames": self.source_frames,
             "in_window": self.in_window,
@@ -750,6 +751,8 @@ def json_safe(value: Any) -> Any:
 
 PROVENANCE_ENV = "NCORE_CONVERTER_PROVENANCE_JSON"
 PROVENANCE_STAMP = Path(__file__).resolve().parent / "BUILD_PROVENANCE.json"
+# untracked file names recorded in the provenance (the count is complete)
+UNTRACKED_NAMES_MAX = 50
 
 
 def _git_state_from_repo(repo_root: Path) -> Optional[Dict[str, Any]]:
@@ -764,15 +767,16 @@ def _git_state_from_repo(repo_root: Path) -> Optional[Dict[str, Any]]:
     if not head:
         return None
     # untracked (not ignored) files count as dirty: a new file left out of a commit must not read as "clean"
-    status = git("status", "--porcelain")
+    status = git("status", "--porcelain", "--untracked-files=all")
     diff = git("diff", "HEAD")
     lines = [ln for ln in (status or b"").decode().splitlines() if ln.strip()]
-    untracked = sum(1 for ln in lines if ln.startswith("??"))
+    untracked = [ln[3:] for ln in lines if ln.startswith("??")]
     dirty = bool(lines)
     return {
         "git_commit": head.decode().strip(),
         "git_dirty": dirty,
-        "git_untracked_files": untracked,
+        "git_untracked_files": len(untracked),
+        "git_untracked_names": untracked[:UNTRACKED_NAMES_MAX],
         "git_diff_sha256": hashlib.sha256(diff).hexdigest() if dirty and diff is not None else None,
         "git_source": "git",
     }
@@ -783,9 +787,12 @@ def _git_state_from_stamp(path: Path, source: str) -> Optional[Dict[str, Any]]:
         stamp = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
+    names = stamp.get("git_untracked_names")
     return {
         "git_commit": str(stamp.get("git_commit", "unknown")),
         "git_dirty": bool(stamp.get("git_dirty", False)),
+        "git_untracked_files": int(stamp.get("git_untracked_files", 0) or 0),
+        "git_untracked_names": [str(n) for n in names][:UNTRACKED_NAMES_MAX] if isinstance(names, list) else [],
         "git_diff_sha256": stamp.get("git_diff_sha256"),
         "git_source": source,
     }

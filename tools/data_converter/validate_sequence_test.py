@@ -49,16 +49,23 @@ from ncore.impl.data.v4.types import ComponentGroupAssignments
 from tools.data_converter.converter_utils import RigOrigin
 from tools.data_converter.validate_sequence import (
     FAIL,
+    KNOWN_FAIL,
     PASS,
+    ROAD_Z_FAIL_M,
+    ROAD_Z_WARN_M,
     WARN,
+    CheckResult,
     RoadHeight,
     SequenceValidator,
+    ValidationReport,
+    _apply_known_fails,
     _judge_camera_frames,
     _judge_floor_vs_road,
     _judge_lidar_timing,
     _judge_metadata,
     _judge_road_height,
     _judge_static_drift,
+    _judge_track_motion,
     _judge_track_time,
     _near_rig,
     estimate_road_plane,
@@ -112,12 +119,14 @@ def _write_sequence(
     rig_cuboid_offset_z_m: float = 0.0,
     mask_images: Optional[Dict[str, Image.Image]] = None,
     ego_boxes: bool = False,
+    cars: int = 1,
 ) -> str:
     """Rig driving along x at ``rig_speed_m_s`` for 1 s; a forward camera; a lidar ``lidar_height_m`` above the rig
     origin seeing the road (rig z ``road_z_m``, None: no ground), a 2 m car box 10 m ahead and a wall.
 
     ``extra_rig_poses`` adds (timestamp_us, x) rig poses to the trajectory. ``ego_boxes`` adds ``ego_cab`` and
-    ``ego_trailer`` boxes in free space above the rig (no lidar points).
+    ``ego_trailer`` boxes in free space above the rig (no lidar points). ``cars`` > 1 adds cars 4 m apart sideways
+    (two give the 12 near boxes the floor-vs-road check needs).
     """
     interval = HalfClosedInterval.from_start_end(0, 1_000_000)
     groups = ComponentGroupAssignments.create(
@@ -199,7 +208,8 @@ def _write_sequence(
 
     # rig-frame scene: the car box 10 m ahead (floor on the road at z 0), a wall 20 m ahead, the road
     rng = np.random.default_rng(0)
-    box_points = np.array([10.0, 0.0, 1.0]) + rng.uniform(-0.8, 0.8, size=(200, 3))
+    car_y = [4.0 * ((c + 1) // 2) * (1 if c % 2 else -1) for c in range(cars)]  # 0, 4, -4, ...
+    box_points = np.concatenate([np.array([10.0, y, 1.0]) + rng.uniform(-0.8, 0.8, size=(200, 3)) for y in car_y])
     wall_points = np.stack([np.full(400, 20.0), rng.uniform(-10, 10, 400), rng.uniform(0.1, 3.0, 400)], axis=1)
     parts = [box_points, wall_points] + ([_ground_points(road_z_m)] if road_z_m is not None else [])
     points = np.concatenate(parts) - np.array([0.0, 0.0, lidar_height_m])  # into the lidar frame
@@ -227,21 +237,22 @@ def _write_sequence(
             generic_data={},
             generic_meta_data={},
         )
-        cuboids.append(
-            CuboidTrackObservation(
-                track_id="car_0",
-                class_id="car",
-                timestamp_us=t_end,
-                reference_frame_id=cuboid_reference_frame,
-                reference_frame_timestamp_us=t_end,
-                bbox3=BBox3.from_array(
-                    np.array(
-                        [10.0 + cuboid_offset_m, 0, 1.0 + rig_cuboid_offset_z_m, 2, 2, 2, 0, 0, 0], dtype=np.float32
-                    )
-                ),
-                source=LabelSource.EXTERNAL,
+        for c, y in enumerate(car_y):
+            cuboids.append(
+                CuboidTrackObservation(
+                    track_id=f"car_{c}",
+                    class_id="car",
+                    timestamp_us=t_end,
+                    reference_frame_id=cuboid_reference_frame,
+                    reference_frame_timestamp_us=t_end,
+                    bbox3=BBox3.from_array(
+                        np.array(
+                            [10.0 + cuboid_offset_m, y, 1.0 + rig_cuboid_offset_z_m, 2, 2, 2, 0, 0, 0], dtype=np.float32
+                        )
+                    ),
+                    source=LabelSource.EXTERNAL,
+                )
             )
-        )
         for ego, x in (("ego_cab", 0.0), ("ego_trailer", -8.0)) if ego_boxes else ():
             cuboids.append(
                 CuboidTrackObservation(
@@ -336,6 +347,58 @@ class TestTrackTime(unittest.TestCase):
         self.assertEqual(_judge_track_time(ok + [_box("b", 200, 7.0)])[0], FAIL)
 
 
+class TestTrackMotion(unittest.TestCase):
+    def test_statuses(self):
+        # two tracks every 100 ms, the second moving 1 m per step: plausible
+        ids = ["a"] * 4 + ["b"] * 4
+        times = [0, 100_000, 200_000, 300_000] * 2
+        pos = np.array([[0, 0, 0]] * 4 + [[x, 0, 0] for x in range(4)], dtype=float)
+        self.assertEqual(_judge_track_motion(ids, times, pos)[0], PASS)
+        # storage order does not matter
+        self.assertEqual(_judge_track_motion(ids[::-1], times[::-1], pos[::-1])[0], PASS)
+        # a re-stamped box 11 ms after its predecessor, 0.5 m away (PandaSet seam case), and a 234 m/s jump
+        status, msg, metrics = _judge_track_motion(ids + ["b"], times + [311_000], np.vstack([pos, [[3.5, 0, 0]]]))
+        self.assertEqual(status, WARN, msg)
+        self.assertEqual(metrics["close_steps_with_motion"], 1)
+        status, _, metrics = _judge_track_motion(["c", "c"], [0, 100_000], np.array([[0.0, 0, 0], [23.4, 0, 0]]))
+        self.assertEqual((status, metrics["fast_steps"]), (WARN, 1))
+        # equal stamps without motion are left to cuboid_track_time / cuboid_track_ids
+        self.assertEqual(_judge_track_motion(["d", "d"], [5, 5], np.zeros((2, 3)))[0], PASS)
+
+
+class TestRoadFitStability(unittest.TestCase):
+    def test_spread(self):
+        stable = RoadHeight(-0.02, -0.05, 0.01, 12, 12, 8.0, 0.1, 0.1, 12, ["lidar"])
+        self.assertEqual(_judge_road_height(stable, ROAD_Z_WARN_M, ROAD_Z_FAIL_M)[0], PASS)
+        unstable = RoadHeight(-0.02, -0.30, 0.40, 12, 12, 8.0, 0.1, 0.1, 12, ["lidar"])
+        status, msg = _judge_road_height(unstable, ROAD_Z_WARN_M, ROAD_Z_FAIL_M)
+        self.assertEqual(status, WARN)
+        self.assertIn("unstable road fit", msg)
+        failing = RoadHeight(0.317, -0.34, 1.38, 12, 12, 8.0, 0.1, 0.1, 12, ["lidar"])  # CADC 2019_02_27_0045
+        status, msg = _judge_road_height(failing, ROAD_Z_WARN_M, ROAD_Z_FAIL_M)
+        self.assertEqual(status, FAIL)
+        self.assertIn("unstable road fit", msg)
+
+
+class TestKnownFails(unittest.TestCase):
+    def test_declared_fail_is_reported_apart(self):
+        report = ValidationReport("unused")
+        report.checks = [CheckResult("rig_road_height", FAIL, "road z +0.317 m"), CheckResult("metadata", WARN, "x")]
+        _apply_known_fails(report.checks, {"rig_road_height": "snowbank road fit"})
+        self.assertEqual(report.checks[0].status, KNOWN_FAIL)
+        self.assertIn("snowbank road fit", report.checks[0].message)
+        self.assertEqual(report.status, KNOWN_FAIL)  # above WARN, below FAIL
+
+    def test_other_fails_and_results_stay(self):
+        report = ValidationReport("unused")
+        report.checks = [CheckResult("rig_road_height", PASS, "ok"), CheckResult("cuboids", FAIL, "none")]
+        _apply_known_fails(report.checks, {"rig_road_height": "snowbank road fit"})
+        self.assertEqual([c.status for c in report.checks], [PASS, FAIL])
+        self.assertEqual(report.status, FAIL)
+        _apply_known_fails(report.checks, None)  # sequences without the meta key
+        self.assertEqual(report.status, FAIL)
+
+
 class TestLabelCoverage(unittest.TestCase):
     """Sequences trimmed to their labelled run must be annotated from start to end"""
 
@@ -386,8 +449,9 @@ class TestSequenceValidator(unittest.TestCase):
         return {c.name: c.status for c in _report(**kwargs).checks}
 
     def test_consistent_sequence_passes(self):
-        """The default synthetic sequence (ground at the rig origin, spread ray times, metadata) passes every check"""
-        report = _report()
+        """The default synthetic sequence (ground at the rig origin, spread ray times, metadata; two cars, so the
+        floor-vs-road check is judged) passes every check"""
+        report = _report(cars=2)
         names = {c.name for c in report.checks}
         for name in (
             "rig_road_height",
@@ -396,8 +460,12 @@ class TestSequenceValidator(unittest.TestCase):
             "metadata",
             "static_object_drift",
             "cuboid_floor_vs_road",
+            "cuboid_track_time",
+            "cuboid_track_motion",
         ):
             self.assertIn(name, names)
+        floor = next(c for c in report.checks if c.name == "cuboid_floor_vs_road")
+        self.assertNotIn("not judged", floor.message)
         for c in report.checks:
             if (
                 c.name == "cuboid_heading_vs_motion"
@@ -414,6 +482,30 @@ class TestSequenceValidator(unittest.TestCase):
     def test_unknown_cuboid_reference_frame_fails(self):
         statuses = self._statuses(cuboid_reference_frame="not_a_frame")
         self.assertEqual(statuses["cuboids"], FAIL)
+
+    def test_floor_vs_road_end_to_end(self):
+        """Boxes sunk 0.5 m below the ground FAIL the judged floor check; on the ground they PASS. The ground is
+        measured around each box from the LiDAR returns"""
+        report = _report(cars=2)
+        floor = next(c for c in report.checks if c.name == "cuboid_floor_vs_road")
+        self.assertEqual(floor.status, PASS, floor.message)
+        self.assertEqual(floor.metrics["reference"], "local_ground")
+        self.assertLess(abs(floor.metrics["floor_minus_ground_m"]), 0.05)
+        self.assertEqual(self._statuses(cars=2, rig_cuboid_offset_z_m=-0.5)["cuboid_floor_vs_road"], FAIL)
+
+    def test_floor_vs_unstable_road_plane_not_judged(self):
+        """The rig road plane fallback cannot judge floors when the road fit is unstable (CADC snowbank drives)"""
+        floors = [-0.40] * 14
+        self.assertEqual(_judge_floor_vs_road(floors, True)[0], FAIL)
+        status, msg, _ = _judge_floor_vs_road(floors, True, road_spread_m=1.73)
+        self.assertEqual(status, WARN)
+        self.assertIn("not judged", msg)
+        self.assertEqual(_judge_floor_vs_road(floors, True, local_ground=True, road_spread_m=1.73)[0], FAIL)
+
+    def test_floor_vs_road_without_ground_returns(self):
+        """Without ground returns around the boxes the check falls back to the rig road plane"""
+        floor = next(c for c in _report(cars=2, road_z_m=None).checks if c.name == "cuboid_floor_vs_road")
+        self.assertEqual(floor.metrics["reference"], "road_plane", floor.message)
 
     def test_misplaced_cuboids_fail_lidar_consistency(self):
         # boxes 5 m beside the object (no road returns either): they contain no lidar points

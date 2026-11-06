@@ -58,6 +58,9 @@ from tools.data_converter.converter_utils import FRAME_DROP_REASONS, PER_POINT_T
 
 
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
+# A FAIL the converter declares as known for the sequence (sequence meta ``known_validator_fails``: check name ->
+# reason, e.g. a road fit that catches snowbanks): reported apart from real failures and not counted as one
+KNOWN_FAIL = "KNOWN_FAIL"
 
 # Trajectory plausibility: faster than this between consecutive poses indicates a pose glitch
 MAX_PLAUSIBLE_SPEED_M_S = 80.0
@@ -138,8 +141,21 @@ STATIC_DRIFT_WARN_MAX_M = 1.5
 # Also reported (not judged): the drift of observations within this range of the rig (far boxes carry label noise)
 STATIC_NEAR_RANGE_M = 60.0
 # Vehicle box floors against the road plane under them (a cuboid left in an old rig frame sits off the road)
+# Per-track motion, whatever the storage order: consecutive boxes of a track closer in time than this that moved, or
+# implying a faster speed, warn (a re-stamped box near its predecessor's time; round 1's PandaSet case was ~234 m/s)
+TRACK_MIN_STEP_US = 20_000
+TRACK_MIN_MOTION_M = 0.10
+TRACK_MAX_SPEED_M_S = 60.0
+# Road-fit stability: per-frame road heights scattering more than this (p10..p90) make the median untrustworthy
+ROAD_FIT_SPREAD_WARN_M = 0.30
 FLOOR_NEAR_RANGE_M = 20.0
 FLOOR_MIN_BOXES = 10
+# Local ground of a box: the 10th percentile height of the LiDAR returns 0.3-1.5 m outside its footprint, at up to
+# FLOOR_FRAMES sampled LiDAR frames (the rig's road plane does not hold under cars parked above or below the road)
+FLOOR_RING_M = (0.3, 1.5)
+FLOOR_GROUND_MIN_POINTS = 20
+FLOOR_GROUND_PERCENTILE = 10
+FLOOR_FRAMES = 12
 FLOOR_PASS_M = 0.15
 FLOOR_WARN_M = 0.30
 # Box corner sign pattern and the 12 edges between corners differing in one coordinate
@@ -161,6 +177,18 @@ class CheckResult:
 
 def _json_list(value: object) -> List[str]:
     return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def _apply_known_fails(checks: Sequence[CheckResult], known: object) -> None:
+    """FAIL results of the checks a sequence declares as known (``known_validator_fails``: check name -> reason)
+    become KNOWN_FAIL with the reason appended; any other result is left as it is"""
+    if not isinstance(known, Mapping):
+        return
+    reasons: Dict[str, Any] = {str(name): reason for name, reason in known.items()}
+    for c in checks:
+        if c.status == FAIL and c.name in reasons:
+            c.status = KNOWN_FAIL
+            c.message = f"{c.message} [known: {reasons[c.name]}]"
 
 
 def _mask_problems(masks: Dict[str, Any], resolution: Tuple[int, ...]) -> List[str]:
@@ -187,7 +215,9 @@ class ValidationReport:
     @property
     def status(self) -> str:
         statuses = {c.status for c in self.checks}
-        return FAIL if FAIL in statuses else WARN if WARN in statuses else PASS
+        if FAIL in statuses:
+            return FAIL
+        return KNOWN_FAIL if KNOWN_FAIL in statuses else WARN if WARN in statuses else PASS
 
     def add(self, name: str, status: str, message: str, **metrics) -> None:
         self.checks.append(CheckResult(name, status, message, dict(metrics)))
@@ -430,6 +460,11 @@ def _judge_road_height(rh: RoadHeight, warn_m: float, fail_m: float) -> Tuple[st
     else:
         status = WARN
         msg += f"; |z| above {fail_m} m but low coverage"
+    if rh.road_z_p10_m is not None and rh.road_z_p90_m is not None:
+        spread = rh.road_z_p90_m - rh.road_z_p10_m
+        if spread > ROAD_FIT_SPREAD_WARN_M:  # e.g. snowbanks caught by the fit in some frames
+            status = WARN if status == PASS else status
+            msg += f"; unstable road fit (p10..p90 spread {spread:.2f} m > {ROAD_FIT_SPREAD_WARN_M} m)"
     tilt = max(abs(rh.pitch_deg or 0.0), abs(rh.roll_deg or 0.0))
     if rh.pitch_deg is not None:
         msg += f"; road pitch {rh.pitch_deg:+.2f} deg, roll {rh.roll_deg:+.2f} deg"
@@ -613,29 +648,78 @@ def _judge_track_time(observations: Sequence[CuboidTrackObservation]) -> Tuple[s
     return (FAIL if bad else PASS), msg
 
 
+def _judge_track_motion(
+    track_ids: Sequence[str], timestamps_us: Sequence[int], positions_m: np.ndarray
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Status, message and metrics of the cuboid_track_motion check, independent of the storage order: per track in
+    time order, consecutive boxes less than ``TRACK_MIN_STEP_US`` apart that moved more than ``TRACK_MIN_MOTION_M``,
+    or implying more than ``TRACK_MAX_SPEED_M_S``, warn"""
+    by_track: Dict[str, List[int]] = defaultdict(list)
+    for i, track in enumerate(track_ids):
+        by_track[str(track)].append(i)
+    t_all = np.asarray(timestamps_us, dtype=np.int64)
+    p_all = np.asarray(positions_m, dtype=np.float64).reshape(-1, 3)
+    steps = close = fast = 0
+    worst: Optional[Tuple[float, str, int, float]] = None  # (speed, track, dt_us, distance_m)
+    for track, idx in by_track.items():
+        order = np.asarray(idx)[np.argsort(t_all[idx], kind="stable")]
+        dt = np.diff(t_all[order])
+        dist = np.linalg.norm(np.diff(p_all[order], axis=0), axis=1)
+        steps += len(dt)
+        moved_close = (dt < TRACK_MIN_STEP_US) & (dist > TRACK_MIN_MOTION_M)
+        speed = np.where(dt > 0, dist / np.maximum(dt, 1) * 1e6, np.where(dist > TRACK_MIN_MOTION_M, np.inf, 0.0))
+        too_fast = speed > TRACK_MAX_SPEED_M_S
+        close += int(moved_close.sum())
+        fast += int(too_fast.sum())
+        for k in np.flatnonzero(moved_close | too_fast):
+            if worst is None or speed[k] > worst[0]:
+                worst = (float(speed[k]), track, int(dt[k]), float(dist[k]))
+    msg = (
+        f"{len(by_track)} tracks, {steps} steps; {close} closer than {TRACK_MIN_STEP_US / 1e3:.0f} ms with motion, "
+        f"{fast} faster than {TRACK_MAX_SPEED_M_S:.0f} m/s"
+    )
+    if worst is not None:
+        msg += f" (e.g. track '{worst[1]}': {worst[3]:.3f} m in {worst[2] / 1e3:.1f} ms)"
+    metrics = {"steps": steps, "close_steps_with_motion": close, "fast_steps": fast}
+    return (WARN if close or fast else PASS), msg, metrics
+
+
 def _near_rig(T_world_box: np.ndarray, rig_xy: np.ndarray, range_m: float) -> np.ndarray:
     """Indices of the boxes whose world XY lies within ``range_m`` of the rig XY at their own time"""
     return np.flatnonzero(np.linalg.norm(T_world_box[:, :2, 3] - rig_xy, axis=1) <= range_m)
 
 
-def _judge_floor_vs_road(floor_offsets_m: Sequence[float], road_known: bool) -> Tuple[str, str, Dict[str, Any]]:
-    """Status, message and metrics of the cuboid_floor_vs_road check from the vehicle box floors minus the road
-    height under each box"""
-    metrics: Dict[str, Any] = dict(boxes=len(floor_offsets_m))
+def _judge_floor_vs_road(
+    floor_offsets_m: Sequence[float], road_known: bool, local_ground: bool = False, road_spread_m: float = 0.0
+) -> Tuple[str, str, Dict[str, Any]]:
+    """Status, message and metrics of the cuboid_floor_vs_road check from the vehicle box floors minus the ground
+    around each box (``local_ground``: LiDAR returns around the footprint) or the rig's road plane under it; an unstable
+    road plane (``road_spread_m``: per-frame p10..p90) cannot judge the floors"""
+    metrics: Dict[str, Any] = dict(
+        boxes=len(floor_offsets_m), reference="local_ground" if local_ground else "road_plane"
+    )
     if not road_known or len(floor_offsets_m) < FLOOR_MIN_BOXES:
         return (
             PASS,
             f"not judged ({len(floor_offsets_m)} near vehicle boxes, road {'known' if road_known else 'unknown'})",
             metrics,
         )
+    if not local_ground and road_spread_m > ROAD_FIT_SPREAD_WARN_M:
+        return (
+            WARN,
+            f"not judged: too few near vehicle boxes with ground returns, and the rig road plane is unstable (p10..p90 "
+            f"spread {road_spread_m:.2f} m)",
+            metrics,
+        )
     offset = float(np.median(floor_offsets_m))
-    metrics.update(floor_minus_road_m=offset)
-    msg = f"median floor of {len(floor_offsets_m)} near vehicle boxes {offset:+.3f} m from the road under them"
+    metrics["floor_minus_ground_m" if local_ground else "floor_minus_road_m"] = offset
+    where = "the ground around them (LiDAR returns)" if local_ground else "the road under them (rig road plane)"
+    msg = f"median floor of {len(floor_offsets_m)} near vehicle boxes {offset:+.3f} m from {where}"
     if abs(offset) <= FLOOR_PASS_M:
         return PASS, msg, metrics
     if abs(offset) <= FLOOR_WARN_M:
         return WARN, msg, metrics
-    return FAIL, msg + ": the boxes do not sit on the road (a rig frame mismatch?)", metrics
+    return FAIL, msg + ": the boxes do not sit on the ground (a rig frame mismatch?)", metrics
 
 
 def _judge_metadata(meta: Mapping[str, Any], require_metadata: bool) -> Tuple[str, str]:
@@ -747,6 +831,11 @@ class SequenceValidator:
             self._run_check(
                 "cuboid_track_time", lambda: self.report.add("cuboid_track_time", *_judge_track_time(observations))
             )
+            if self.T_world_box is not None:
+                T_world_box_motion = self.T_world_box
+                self._run_check(
+                    "cuboid_track_motion", lambda: self._check_track_motion(observations, T_world_box_motion)
+                )
             self._run_check("cuboid_dimensions", lambda: self._check_cuboid_dimensions(observations))
             if self.T_world_box is not None:
                 T_world_box = self.T_world_box
@@ -760,6 +849,7 @@ class SequenceValidator:
                     "cuboid_floor_vs_road", lambda: self._check_floor_vs_road(observations, T_world_box_floor)
                 )
         self._run_check("lidar_camera_projection", self._check_projection)
+        _apply_known_fails(self.report.checks, self.loader.generic_meta_data.get("known_validator_fails"))
         if self.overlay_dir is not None:
             try:
                 self._render_bev(UPath(self.overlay_dir) / self.report.sequence_id)
@@ -1150,8 +1240,94 @@ class SequenceValidator:
                 road = rh.road_z_m + slope_x * T_rig_box[near, 0, 3] + slope_y * T_rig_box[near, 1, 3]
                 floors = (T_rig_box[near, 2, 3] - h[near] / 2 - road).tolist()
         road_known = self.road_height is not None and self.road_height.road_z_m is not None
-        status, msg, metrics = _judge_floor_vs_road(floors, road_known)
+        local = self._floors_vs_local_ground(observations, T_world_box, idx) if idx else []
+        if len(local) >= FLOOR_MIN_BOXES:
+            status, msg, metrics = _judge_floor_vs_road(local, True, local_ground=True)
+            if len(floors) >= FLOOR_MIN_BOXES and road_known:
+                plane = float(np.median(floors))
+                metrics.update(floor_minus_road_m=plane)
+                msg += f" (against the rig road plane {plane:+.3f} m over {len(floors)} boxes)"
+        else:
+            rh = self.road_height
+            spread = (
+                rh.road_z_p90_m - rh.road_z_p10_m
+                if rh is not None and rh.road_z_p10_m is not None and rh.road_z_p90_m is not None
+                else 0.0
+            )
+            status, msg, metrics = _judge_floor_vs_road(floors, road_known, road_spread_m=spread)
         self.report.add("cuboid_floor_vs_road", status, msg, **metrics)
+
+    def _floors_vs_local_ground(
+        self, observations: List[CuboidTrackObservation], T_world_box: np.ndarray, idx: Sequence[int]
+    ) -> List[float]:
+        """Floor minus local ground of the vehicle boxes ``idx`` within 20 m of the rig at up to ``FLOOR_FRAMES``
+        sampled LiDAR frames (the box nearest in time per track within ``CUBOID_TIME_TOLERANCE_US``): the ground is the
+        ``FLOOR_GROUND_PERCENTILE`` height of the fused returns ``FLOOR_RING_M`` outside the box footprint"""
+        loader = self.loader
+        lidars = [lid for lid in loader.lidar_ids if loader.get_lidar_sensor(lid).frames_count]
+        if not lidars:
+            return []
+        sensors = {lid: loader.get_lidar_sensor(lid) for lid in lidars}
+        ref = max(lidars, key=lambda lid: sensors[lid].frames_count)
+        ends = {lid: sensors[lid].frames_timestamps_us[:, 1].astype(np.int64) for lid in lidars}
+        T_sensor_rig = {
+            lid: np.asarray(
+                loader.pose_graph.evaluate_poses(lid, "rig", np.array(int(ends[lid][0]), dtype=np.uint64)),
+                dtype=np.float64,
+            ).reshape(4, 4)
+            for lid in lidars
+        }
+        times = np.array([int(observations[i].timestamp_us) for i in idx], dtype=np.int64)
+        tracks = np.array([observations[i].track_id for i in idx])
+        dims = np.array([observations[i].bbox3.dim for i in idx], dtype=np.float64)
+        out: List[float] = []
+        for i in _sample_indices(len(ends[ref]), FLOOR_FRAMES):
+            t_ref = int(ends[ref][i])
+            close = np.flatnonzero(np.abs(times - t_ref) <= CUBOID_TIME_TOLERANCE_US)
+            if not len(close):
+                continue
+            nearest: Dict[str, int] = {}
+            for k in close:  # the box nearest in time per track
+                if tracks[k] not in nearest or abs(times[k] - t_ref) < abs(times[nearest[tracks[k]]] - t_ref):
+                    nearest[tracks[k]] = int(k)
+            xyz = []
+            for lid in lidars:
+                j = int(np.argmin(np.abs(ends[lid] - t_ref)))
+                if abs(int(ends[lid][j]) - t_ref) > ROAD_FUSE_WINDOW_US:
+                    continue
+                pc = sensors[lid].get_frame_point_cloud(j, motion_compensation=False, with_start_points=False)
+                T = T_sensor_rig[lid]
+                xyz.append(np.asarray(pc.xyz_m_end, dtype=np.float64) @ T[:3, :3].T + T[:3, 3])
+            if not xyz:
+                continue
+            pts = np.concatenate(xyz)
+            T_rig_world = np.asarray(
+                loader.pose_graph.evaluate_poses("world", "rig", np.array(t_ref, dtype=np.uint64)), dtype=np.float64
+            ).reshape(4, 4)
+            for k in nearest.values():
+                T_rig_box = T_rig_world @ T_world_box[idx[k]]
+                c = T_rig_box[:3, 3]
+                if np.hypot(c[0], c[1]) > FLOOR_NEAR_RANGE_M:
+                    continue
+                yaw = np.arctan2(T_rig_box[1, 0], T_rig_box[0, 0])
+                d = pts[:, :2] - c[:2]
+                u = np.cos(yaw) * d[:, 0] + np.sin(yaw) * d[:, 1]
+                v = -np.sin(yaw) * d[:, 0] + np.cos(yaw) * d[:, 1]
+                half_l, half_w = dims[k, 0] / 2, dims[k, 1] / 2
+                outer = (np.abs(u) <= half_l + FLOOR_RING_M[1]) & (np.abs(v) <= half_w + FLOOR_RING_M[1])
+                inner = (np.abs(u) <= half_l + FLOOR_RING_M[0]) & (np.abs(v) <= half_w + FLOOR_RING_M[0])
+                ring = outer & ~inner
+                if int(ring.sum()) < FLOOR_GROUND_MIN_POINTS:
+                    continue
+                ground = float(np.percentile(pts[ring, 2], FLOOR_GROUND_PERCENTILE))
+                out.append(float(c[2] - dims[k, 2] / 2 - ground))
+        return out
+
+    def _check_track_motion(self, observations: List[CuboidTrackObservation], T_world_box: np.ndarray) -> None:
+        status, msg, metrics = _judge_track_motion(
+            [o.track_id for o in observations], [int(o.timestamp_us) for o in observations], T_world_box[:, :3, 3]
+        )
+        self.report.add("cuboid_track_motion", status, msg, **metrics)
 
     def _cuboids_in_world(self, observations: List[CuboidTrackObservation]) -> np.ndarray:
         """World-frame box poses [N, 4, 4] of all observations (pose evaluation batched per reference frame)"""
@@ -1638,7 +1814,8 @@ def main(
 ) -> None:
     """Validate converted NCore V4 sequences.
 
-    PATHS are sequence meta JSON files and/or output directories containing ``<seq>/<seq>.json``.
+    PATHS are sequence meta JSON files and/or output directories containing ``<seq>/<seq>.json``. Exits 1 if any
+    sequence FAILs; a KNOWN_FAIL (a FAIL the sequence meta declares in ``known_validator_fails``) is counted apart.
     """
     logging.basicConfig(level=logging.DEBUG if verbose else logging.WARNING)
     reports = validate_sequences(

@@ -18,36 +18,43 @@
 Re-origining the rig moves ``rig`` and ``world`` but not ``world_global``, so poses are compared there. Every item is
 a PROBLEM when it fails (exit code 1), and every difference is reported with its magnitude:
 
-- IDs: the sequence id (unless ``--partial`` or ``--allow-id-change``) and the camera / LiDAR / radar ids (sensors only
-  in OLD pass with ``--allow-removed-sensors`` and are listed);
+- IDs: the sequence id (unless ``--partial`` or ``--allow-id-change``) and the camera / LiDAR / radar ids: a sensor
+  only in OLD passes only if it matches a ``--removed-sensor PATTERN`` (fnmatch; listed), a sensor only in NEW never
+  passes, and no common sensor at all fails;
 - the sequence interval: equal (``--partial``: NEW inside OLD, for a NEW sequence that covers part of OLD, e.g. a
   KITTI-360 segment of an old whole-drive conversion);
 - per sensor in both:
   - frames matched by their END timestamp: every NEW frame has an OLD match and every OLD frame inside NEW's span a
-    NEW match (equal counts); a sensor without common frames fails;
+    NEW match (equal counts); a sensor without frames, or without common frames, fails;
   - ``T_sensor_world_global`` at every matched frame within ``--tol-m`` / ``--tol-deg``;
   - camera intrinsics and LiDAR models equal;
   - the implied offset ``t(T_sensor_rig_old) - t(T_sensor_rig_new)`` equals the change of the recorded
     ``rig_origin`` offset (pure translations);
-  - the data of ``--data-frames`` sampled matched frames: image bytes; ray directions, distances, per-ray times and
-    intensities;
-- cuboids, matched by ``(track_id, timestamp_us)``: no match while either side has cuboids, unmatched OLD (dropped)
-  or NEW (added) observations, class or size changes, ``world_global`` box poses beyond the tolerance.
+  - the data of ``--data-frames`` (>= 1) sampled matched frames: image bytes; ray directions, distances, per-ray
+    times and intensities;
+- cuboids, matched by ``(track_id, timestamp_us)`` (``capture_stamps``: see below): no match while either side has
+  cuboids, unmatched OLD (dropped) or NEW (added) observations, class or size changes, ``world_global`` box poses
+  beyond the tolerance.
 
 Intended changes are declared with ``--intended NAME`` (repeatable); each relaxes one item and is listed in the report:
 
-- ``capture_stamps``: cuboid stamps moved to their capture times (PandaSet): cuboids are matched per track by the
-  nearest time within ``--cuboid-time-tol-us``; OLD boxes the new conversion drops for a repeated sweep or a stamp
-  not after the track's previous one (cuboid meta ``cuboid_time.dropped_repeated_sweep`` and
-  ``dropped_not_after_previous``) may stay unmatched;
+- ``capture_stamps``: cuboid stamps moved to their capture times (PandaSet): after the exact matches, the boxes of a
+  track whose stamps lie within ``--cuboid-time-tol-us`` are paired by the smallest ``world_global`` translation
+  difference (a re-stamped box keeps its pose; the nearest time alone mis-pairs boxes captured near the previous
+  frame); OLD boxes the new conversion drops for a repeated sweep or a stamp not after the track's previous one
+  (cuboid meta ``cuboid_time.dropped_repeated_sweep`` and ``dropped_not_after_previous``) may stay unmatched;
 - ``sweep_period``: LiDAR frame windows and per-ray times moved by up to 5 ms (KITTI-360 sweep = frame period); frames
   are matched by the nearest END, rays must still agree in direction and distance;
-- ``bridged_gaps``: sensor poses inside NEW's bridged pose gaps (``kitti360_segment.bridged_pose_gaps``) may differ by
-  up to 0.05 m / 0.5 deg;
-- ``pose_extension``: sensor poses inside NEW's extrapolated head / tail spans (``argoverse2_pose_extrapolation_us``)
-  may differ by up to 0.05 m / 0.5 deg;
-- ``deskew_rounding``: rays de-skewed by the converter with the re-expressed trajectory differ by float rounding (up to
-  0.05 deg and 1e-4 m; CADC);
+- ``bridged_gaps``: sensor poses inside NEW's bridged pose gaps (``kitti360_segment.bridged_pose_gaps``; each window is
+  the gap's own span plus the 60 ms camera lead, at most 1 s + 60 ms) may differ by up to 0.02 m / 0.1 deg;
+- ``pose_extension``: sensor poses inside NEW's extrapolated head / tail spans (``argoverse2_pose_extrapolation_us``,
+  at most 150 ms + 60 ms) may differ by up to 0.02 m / 0.1 deg;
+- ``deskew_rounding``: rays de-skewed by the converter with the re-expressed trajectory differ by float rounding: each
+  ray within 1e-3 deg in direction or 1e-4 m in point position (float32 positions of near rays turn into large
+  angles), and distances within 1e-4 m;
+
+Rays of frames inside a declared window are reported apart (``window_frames``) but judged like all others: a window
+relaxes poses only.
 - ``ego_tracks``: NEW-only ``ego_*`` tracks (TruckDrive ``--keep-ego-vehicle``);
 - ``ouster_time_shift``: Ouster per-ray times shifted by NEW's ``time_shift_us``.
 
@@ -57,12 +64,13 @@ Intended changes are declared with ``--intended NAME`` (repeatable); each relaxe
 from __future__ import annotations
 
 import dataclasses
+import fnmatch
 import io
 import json
 import logging
 
 from collections import defaultdict
-from typing import Any, Dict, List, Sequence, Set, Tuple, cast
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, cast
 
 import click
 import numpy as np
@@ -86,10 +94,13 @@ INTENDED_CHANGES = (
     "ouster_time_shift",
 )
 SWEEP_PERIOD_TOL_US = 5_000
-WINDOW_POSE_TOL_M = 0.05  # bridged gaps / extrapolated spans
-WINDOW_POSE_TOL_DEG = 0.5
-DESKEW_TOL_DEG = 0.05
-DESKEW_TOL_M = 1e-4
+WINDOW_POSE_TOL_M = 0.02  # bridged gaps / extrapolated spans (round 1 measured 0.011 m / 0.044 deg)
+WINDOW_POSE_TOL_DEG = 0.1
+CAMERA_LEAD_US = 60_000  # camera frame ENDs precede the LiDAR END of their KITTI-360 frame
+MAX_BRIDGED_GAP_US = 1_000_000  # the KITTI-360 converter bridges pose gaps of at most 1 s (max_pose_gap_seconds)
+MAX_POSE_EXTENSION_US = 150_000  # AV2 warns beyond this extrapolation (POSE_EXTRAPOLATION_WARN_US)
+DESKEW_TOL_DEG = 1e-3  # per ray: direction within this ...
+DESKEW_TOL_M = 1e-4  # ... or point position (and distance) within this
 CUBOID_DIM_TOL_M = 1e-4
 
 
@@ -97,6 +108,15 @@ def _open(meta: str) -> Tuple[SequenceLoaderV4, SequenceComponentGroupsReader]:
     reader = SequenceComponentGroupsReader([UPath(meta)])
     has_cuboids = "default" in reader.open_component_readers(CuboidsComponent.Reader)
     return SequenceLoaderV4(reader, cuboids_component_group_name="default" if has_cuboids else None), reader
+
+
+def _frame_ends(sensor: Any) -> np.ndarray:
+    """END timestamps of a sensor's frames (empty for a sensor component without frames, which NCore refuses to
+    index)"""
+    try:
+        return np.asarray(sensor.frames_timestamps_us, dtype=np.int64).reshape(-1, 2)[:, 1]
+    except (IndexError, RuntimeError):
+        return np.zeros(0, dtype=np.int64)
 
 
 def _pose_errors(T_a: np.ndarray, T_b: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -228,17 +248,22 @@ def params_equal(a: Any, b: Any) -> bool:
     return bool(a == b)
 
 
-def _time_windows(new: SequenceLoaderV4, intended: Set[str]) -> List[Tuple[int, int]]:
-    """Time spans of NEW where sensor poses may differ (bridged pose gaps, extrapolated head / tail)"""
+def _time_windows(new: SequenceLoaderV4, intended: Set[str], problems: List[str]) -> List[Tuple[int, int]]:
+    """Time spans of NEW where sensor poses may differ (bridged pose gaps, extrapolated head / tail), each bounded by
+    the span it declares; a declared span beyond the converters' limits is a problem and is not relaxed"""
     windows: List[Tuple[int, int]] = []
     meta = cast(Dict[str, Any], dict(new.generic_meta_data))
     interval = new.sequence_timestamp_interval_us
+    start, end = int(interval.start), int(interval.end)
     if "pose_extension" in intended:
         head, tail = (list(meta.get("argoverse2_pose_extrapolation_us") or []) + [0, 0])[:2]
-        if head:
-            windows.append((int(interval.start), int(interval.start) + int(head)))
-        if tail:
-            windows.append((int(interval.end) - int(tail), int(interval.end)))
+        for name, span in (("head", int(head)), ("tail", int(tail))):
+            if span > MAX_POSE_EXTENSION_US:
+                problems.append(f"declared pose extension {name} {span} us > {MAX_POSE_EXTENSION_US} us: not relaxed")
+            elif span > 0:
+                windows.append(
+                    (start, start + span + CAMERA_LEAD_US) if name == "head" else (end - span - CAMERA_LEAD_US, end)
+                )
     if "bridged_gaps" in intended:
         seg = meta.get("kitti360_segment") or {}
         gaps = seg.get("bridged_pose_gaps") or []
@@ -248,11 +273,20 @@ def _time_windows(new: SequenceLoaderV4, intended: Set[str]) -> List[Tuple[int, 
             ends = new.get_lidar_sensor(lidars[0]).frames_timestamps_us[:, 1].astype(np.int64)
             f0 = int(seg.get("first_frame", 0))
             for gap in gaps:
-                a = min(max(int(gap[0]) - f0, 0), len(ends) - 1)
-                b = min(max(int(gap[1]) - f0, 0), len(ends) - 1)
-                lo = int(interval.start) if int(gap[0]) < f0 else int(ends[a])
-                hi = int(interval.end) if int(gap[1]) - f0 >= len(ends) else int(ends[b])
-                windows.append((lo - 60_000, hi))  # camera ENDs precede the lidar END of their frame
+                a, b = int(gap[0]) - f0, int(gap[1]) - f0
+                span = int(gap[2]) if len(gap) > 2 else MAX_BRIDGED_GAP_US
+                if span > MAX_BRIDGED_GAP_US:
+                    problems.append(
+                        f"declared bridged gap {list(gap)[:3]} longer than {MAX_BRIDGED_GAP_US} us: not relaxed"
+                    )
+                    continue
+                if 0 <= a < len(ends):  # [END of the frame before the gap, + the gap's own span]
+                    lo, hi = int(ends[a]), int(ends[a]) + span
+                elif 0 <= b < len(ends):  # the gap starts before the segment
+                    lo, hi = int(ends[b]) - span, int(ends[b])
+                else:
+                    continue
+                windows.append((max(lo - CAMERA_LEAD_US, start), min(hi, end)))
     return windows
 
 
@@ -280,21 +314,19 @@ def compare(
     tol_m: float = 1e-3,
     tol_deg: float = 0.01,
     partial: bool = False,
-    allow_removed_sensors: bool = False,
+    removed_sensors: Sequence[str] = (),
     intended: Sequence[str] = (),
     allow_id_change: bool = False,
     data_frames: int = 3,
     cuboid_time_tol_us: int = 110_000,
 ) -> Dict[str, Any]:
     """The comparison report of OLD vs NEW (``problems`` empty: OK). Poses are compared at every matched frame;
-    ``frames`` is kept for API compatibility."""
+    ``frames`` is kept for API compatibility. ``removed_sensors``: fnmatch patterns of the OLD sensors NEW may lack."""
     del frames
     unknown = set(intended) - set(INTENDED_CHANGES)
     if unknown:
         raise ValueError(f"unknown intended change(s) {sorted(unknown)}; known: {INTENDED_CHANGES}")
     intended_set = set(intended)
-    (old, _), (new, new_reader) = _open(old_meta), _open(new_meta)
-    interval_old, interval_new = old.sequence_timestamp_interval_us, new.sequence_timestamp_interval_us
     problems: List[str] = []
     report: Dict[str, Any] = {
         "old": old_meta,
@@ -303,6 +335,14 @@ def compare(
         "sensors": {},
         "problems": problems,
     }
+    try:
+        (old, _), (new, new_reader) = _open(old_meta), _open(new_meta)
+    except (AssertionError, IndexError, KeyError, RuntimeError, ValueError) as e:  # e.g. a sensor without frames
+        problems.append(f"cannot open both sequences: {type(e).__name__}: {e}")
+        report.update(ok=False, cuboids={}, removed_sensors=[], sequence_ids=[], interval_old=[], interval_new=[],
+                      expected_offset_m=[])  # fmt: skip
+        return report
+    interval_old, interval_new = old.sequence_timestamp_interval_us, new.sequence_timestamp_interval_us
 
     # --- IDs and interval -------------------------------------------------------------------------------------------
     report["sequence_ids"] = [old.sequence_id, new.sequence_id]
@@ -311,10 +351,15 @@ def compare(
     removed: List[str] = []
     for kind in ("camera_ids", "lidar_ids", "radar_ids"):
         a, b = set(getattr(old, kind)), set(getattr(new, kind))
-        if b - a or (a - b and not allow_removed_sensors):
-            problems.append(f"{kind} differ: only old {sorted(a - b)}, only new {sorted(b - a)}")
-        removed += sorted(a - b)
+        not_allowed = sorted(s for s in a - b if not any(fnmatch.fnmatchcase(s, p) for p in removed_sensors))
+        if b - a or not_allowed:
+            problems.append(
+                f"{kind} differ: only old {not_allowed} (not on the removed list), only new {sorted(b - a)}"
+            )
+        removed += sorted((a - b) - set(not_allowed))
     report["removed_sensors"] = removed
+    if data_frames < 1:
+        problems.append(f"sensor data not compared (data_frames {data_frames} < 1)")
     report["interval_old"] = [int(interval_old.start), int(interval_old.end)]
     report["interval_new"] = [int(interval_new.start), int(interval_new.end)]
     if partial:
@@ -326,10 +371,13 @@ def compare(
     # --- sensors ----------------------------------------------------------------------------------------------------
     expected_offset = _rig_origin_offset(new) - _rig_origin_offset(old)
     report["expected_offset_m"] = expected_offset.tolist()
-    windows = _time_windows(new, intended_set)
+    windows = _time_windows(new, intended_set, problems)
+    report["windows_us"] = [list(w) for w in windows]
     sensors = [(s, "camera") for s in sorted(set(old.camera_ids) & set(new.camera_ids))]
     sensors += [(s, "lidar") for s in sorted(set(old.lidar_ids) & set(new.lidar_ids))]
     sensors += [(s, "radar") for s in sorted(set(old.radar_ids) & set(new.radar_ids))]
+    if not sensors:
+        problems.append("no common sensor")
     lidar_meta: Dict[str, Dict[str, Any]] = {
         lid: cast(Dict[str, Any], dict(r.generic_meta_data))
         for lid, r in new_reader.open_component_readers(LidarSensorComponent.Reader).items()
@@ -369,10 +417,24 @@ def compare(
         classes = sum(boxes_old[i].class_id != boxes_new[j].class_id for i, j in pairs)
         dims = max(float(np.abs(boxes_old[i].dim - boxes_new[j].dim).max()) for i, j in pairs)
         shift = max(abs(boxes_old[i].timestamp_us - boxes_new[j].timestamp_us) for i, j in pairs)
-        cub.update(world_global_dt_m=float(dt.max()), world_global_dr_deg=float(dr.max()), class_changes=int(classes),
+        # boxes stored relative to the rig move with the poses: a declared window relaxes their poses too
+        in_win = _in_windows(np.array([boxes_new[j].timestamp_us for _, j in pairs], dtype=np.int64), windows)
+        out = ~in_win
+        cub.update(world_global_dt_m=float(dt[out].max()) if out.any() else 0.0,
+                   world_global_dr_deg=float(dr[out].max()) if out.any() else 0.0, class_changes=int(classes),
                    dim_diff_m_max=dims, time_shift_us_max=int(shift))  # fmt: skip
-        if dt.max() > tol_m or dr.max() > tol_deg:
-            problems.append(f"cuboids: world_global box poses differ by {dt.max():.2e} m / {dr.max():.2e} deg")
+        if out.any() and (dt[out].max() > tol_m or dr[out].max() > tol_deg):
+            problems.append(
+                f"cuboids: world_global box poses differ by {dt[out].max():.2e} m / {dr[out].max():.2e} deg"
+            )
+        if in_win.any():
+            cub.update(window_dt_m=float(dt[in_win].max()), window_dr_deg=float(dr[in_win].max()),
+                       window_observations=int(in_win.sum()))  # fmt: skip
+            if dt[in_win].max() > WINDOW_POSE_TOL_M or dr[in_win].max() > WINDOW_POSE_TOL_DEG:
+                problems.append(
+                    f"cuboids: world_global box poses inside declared windows differ by {dt[in_win].max():.3f} m / "
+                    f"{dr[in_win].max():.3f} deg (> {WINDOW_POSE_TOL_M} m / {WINDOW_POSE_TOL_DEG} deg)"
+                )
         if classes:
             problems.append(f"cuboids: {classes} matched observations changed class")
         if dims > CUBOID_DIM_TOL_M:
@@ -417,8 +479,10 @@ def _compare_sensor(
     problems: List[str],
     shift_us: int = 0,
 ) -> Dict[str, Any]:
-    ends_old = s_old.frames_timestamps_us[:, 1].astype(np.int64)
-    ends_new = s_new.frames_timestamps_us[:, 1].astype(np.int64)
+    ends_old, ends_new = _frame_ends(s_old), _frame_ends(s_new)
+    if not len(ends_old) or not len(ends_new):
+        problems.append(f"{sensor_id}: no frames in {'OLD' if not len(ends_old) else 'NEW'}")
+        return {"frames_old": len(ends_old), "frames_new": len(ends_new), "matched": 0, "data": {"frames": 0}}
     tol_us = SWEEP_PERIOD_TOL_US if (kind == "lidar" and "sweep_period" in intended) else 0
     pairs = match_ends(ends_old, ends_new, tol_us)
     expected_old = np.arange(len(ends_old))
@@ -484,8 +548,11 @@ def _compare_sensor(
     in_windows = [
         bool(any(int(frame_new[j][0]) <= hi and int(frame_new[j][1]) >= lo for lo, hi in windows)) for _, j in pairs
     ]
+    # each side's rays in its own rig frame (the OLD rig = the NEW rig + the expected offset): what remains of a ray
+    # difference once an extrinsic change is taken out
+    T_rig_sensor = (T_old.reshape(4, 4).astype(np.float64), T_new.reshape(4, 4).astype(np.float64), expected_offset)
     entry["data"] = _compare_data(
-        sensor_id, kind, s_old, s_new, pairs, data_frames, intended, problems, shift_us, in_windows
+        sensor_id, kind, s_old, s_new, pairs, data_frames, intended, problems, shift_us, in_windows, T_rig_sensor
     )
     return entry
 
@@ -501,16 +568,20 @@ def _compare_data(
     problems: List[str],
     shift_us: int = 0,
     in_windows: Sequence[bool] = (),
+    T_rig_sensor: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
 ) -> Dict[str, Any]:
     """Data equality of up to ``data_frames`` matched frames, with the max differences (per-ray times after removing
-    a declared Ouster ``shift_us``). Rays of frames inside a declared pose window (``in_windows``: extrapolated or
-    bridged poses, which a converter's de-skew uses) may differ up to the de-skew tolerances; such frames are always
-    among the compared ones and reported apart (``window_frames``)."""
+    a declared Ouster ``shift_us``). Rays must be equal, or with ``deskew_rounding`` each within ``DESKEW_TOL_DEG`` in
+    direction or ``DESKEW_TOL_M`` in point position, and within ``DESKEW_TOL_M`` in distance (``rays_beyond_tolerance``
+    counts the others). Frames inside a declared pose window (``in_windows``) are always among the compared ones and
+    reported apart (``window_frames``), but judged the same way. ``T_rig_sensor`` (OLD, NEW extrinsics and the
+    expected rig offset) adds ``rig_point_m_max``: the point difference in the rig frame, which isolates an extrinsic
+    change (reported, not judged)."""
     out: Dict[str, Any] = {"frames": 0}
     if not pairs or data_frames <= 0:
         return out
     time_tol = SWEEP_PERIOD_TOL_US if (kind == "lidar" and "sweep_period" in intended) else 0
-    dir_tol, dist_tol = (DESKEW_TOL_DEG, DESKEW_TOL_M) if "deskew_rounding" in intended else (0.0, 0.0)
+    deskew = "deskew_rounding" in intended
     diffs: Dict[str, float] = defaultdict(float)
     window_diffs: Dict[str, float] = defaultdict(float)
     picks = sorted(set(_sample_indices(len(pairs), data_frames)) | {k for k, w in enumerate(in_windows) if w})
@@ -541,10 +612,23 @@ def _compare_data(
         r_new = np.asarray(s_new.get_frame_ray_bundle_return_distance_m(j, 0), np.float64)
         t_old = np.asarray(s_old.get_frame_ray_bundle_timestamp_us(i), np.int64)
         t_new = np.asarray(s_new.get_frame_ray_bundle_timestamp_us(j), np.int64)
+        point = np.linalg.norm(d_old * r_old[:, None] - d_new * r_new[:, None], axis=1)
+        dist = np.abs(r_old - r_new)
+        if deskew:
+            beyond = ((ang > DESKEW_TOL_DEG) & (point > DESKEW_TOL_M)) | (dist > DESKEW_TOL_M)
+        else:
+            beyond = (ang > 0.0) | (dist > 0.0)
+        target["rays_beyond_tolerance"] += int(beyond.sum())
         target["direction_deg_max"] = max(target["direction_deg_max"], float(ang.max()) if len(ang) else 0.0)
-        target["distance_m_max"] = max(
-            target["distance_m_max"], float(np.abs(r_old - r_new).max()) if len(r_old) else 0.0
-        )
+        target["distance_m_max"] = max(target["distance_m_max"], float(dist.max()) if len(dist) else 0.0)
+        target["point_m_max"] = max(target["point_m_max"], float(point.max()) if len(point) else 0.0)
+        if T_rig_sensor is not None and len(point):
+            T_o, T_n, offset = T_rig_sensor
+            p_old = (d_old * r_old[:, None]) @ T_o[:3, :3].T + T_o[:3, 3]
+            p_new = (d_new * r_new[:, None]) @ T_n[:3, :3].T + T_n[:3, 3] + offset
+            target["rig_point_m_max"] = max(
+                target["rig_point_m_max"], float(np.linalg.norm(p_old - p_new, axis=1).max())
+            )
         dtime = np.abs(t_new - t_old - shift_us)
         diffs["time_us_max"] = max(diffs["time_us_max"], float(dtime.max()) if len(dtime) else 0.0)
         if kind == "lidar":
@@ -556,19 +640,22 @@ def _compare_data(
     out.update(diffs)
     if window_diffs:
         out["window_frames"] = dict(window_diffs)
-        if window_diffs["direction_deg_max"] > DESKEW_TOL_DEG or window_diffs["distance_m_max"] > DESKEW_TOL_M:
+        if window_diffs["rays_beyond_tolerance"]:
             problems.append(
                 f"{sensor_id}: rays in declared pose windows differ by up to {window_diffs['direction_deg_max']:.2e} deg"
-                f" / {window_diffs['distance_m_max']:.2e} m (> {DESKEW_TOL_DEG} deg / {DESKEW_TOL_M} m)"
+                f" / {window_diffs['point_m_max']:.2e} m ({int(window_diffs['rays_beyond_tolerance'])} rays beyond "
+                f"tolerance)"
             )
     if diffs.get("image_bytes_differ"):
         problems.append(f"{sensor_id}: image bytes differ in {int(diffs['image_bytes_differ'])} frames "
                         f"(max pixel difference {diffs['pixel_diff_max']:.0f})")  # fmt: skip
     if diffs.get("ray_count_differs"):
         problems.append(f"{sensor_id}: ray counts differ in {int(diffs['ray_count_differs'])} frames")
-    if diffs.get("direction_deg_max", 0.0) > dir_tol or diffs.get("distance_m_max", 0.0) > dist_tol:
+    if diffs.get("rays_beyond_tolerance"):
         problems.append(
-            f"{sensor_id}: rays differ by up to {diffs['direction_deg_max']:.2e} deg / {diffs['distance_m_max']:.2e} m"
+            f"{sensor_id}: rays differ by up to {diffs['direction_deg_max']:.2e} deg / {diffs['distance_m_max']:.2e} m "
+            f"distance / {diffs['point_m_max']:.2e} m point ({int(diffs['rays_beyond_tolerance'])} rays beyond "
+            f"tolerance)"
         )
     if diffs.get("time_us_max", 0.0) > time_tol:
         problems.append(f"{sensor_id}: per-ray times differ by up to {diffs['time_us_max']:.0f} us")
@@ -582,28 +669,31 @@ def _compare_data(
 @click.argument("new_meta")
 @click.option("--tol-m", type=float, default=1e-3, show_default=True, help="Pose translation tolerance")
 @click.option("--tol-deg", type=float, default=0.01, show_default=True, help="Pose rotation tolerance")
-@click.option("--data-frames", type=int, default=3, show_default=True, help="Matched frames compared ray by ray")
+@click.option(
+    "--data-frames", type=click.IntRange(min=1), default=3, show_default=True, help="Matched frames compared ray by ray"
+)
 @click.option("--json-out", type=str, default=None, help="Write the report as JSON here")
 @click.option(
     "--partial", is_flag=True, default=False, help="NEW covers part of OLD (frames and cuboids in NEW's interval)"
 )
 @click.option(
-    "--allow-removed-sensors",
-    is_flag=True,
-    default=False,
-    help="Sensors of OLD missing in NEW are listed, not problems",
+    "removed_sensors",
+    "--removed-sensor",
+    multiple=True,
+    type=str,
+    help="fnmatch pattern of an OLD sensor NEW may lack (repeatable; e.g. 'radar_*'); listed, not a problem",
 )
 @click.option("--allow-id-change", is_flag=True, default=False, help="A changed sequence id is listed, not a problem")
 @click.option("intended", "--intended", multiple=True, type=click.Choice(INTENDED_CHANGES), help="Declared change")
 @click.option("--cuboid-time-tol-us", type=int, default=110_000, show_default=True, help="capture_stamps matching")
 def main(
-    old_meta, new_meta, tol_m, tol_deg, data_frames, json_out, partial, allow_removed_sensors, allow_id_change,
+    old_meta, new_meta, tol_m, tol_deg, data_frames, json_out, partial, removed_sensors, allow_id_change,
     intended, cuboid_time_tol_us,
 ) -> None:  # fmt: skip
     """Compare OLD_META and NEW_META (two conversions of one sequence) in world_global."""
     logging.basicConfig(level=logging.WARNING)
     report = compare(
-        old_meta, new_meta, tol_m=tol_m, tol_deg=tol_deg, partial=partial, allow_removed_sensors=allow_removed_sensors,
+        old_meta, new_meta, tol_m=tol_m, tol_deg=tol_deg, partial=partial, removed_sensors=removed_sensors,
         intended=intended, allow_id_change=allow_id_change, data_frames=data_frames,
         cuboid_time_tol_us=cuboid_time_tol_us,
     )  # fmt: skip
@@ -612,8 +702,12 @@ def main(
         click.echo(
             f"{sensor_id:36s} frames {e['frames_old']}/{e['frames_new']} matched {e['matched']}  world_global "
             f"{e.get('world_global_dt_m', float('nan')):.2e} m {e.get('world_global_dr_deg', float('nan')):.2e} deg"
-            + (f"  windows {e['window_dt_m']:.3f} m ({e['window_frames']} frames)" if "window_dt_m" in e else "")
-            + f"  implied offset {np.round(e['implied_offset_m'], 4).tolist()}"
+            + (
+                f"  windows {e['window_dt_m']:.3f} m {e['window_dr_deg']:.3f} deg ({e['window_frames']} frames)"
+                if "window_dt_m" in e
+                else ""
+            )
+            + (f"  implied offset {np.round(e['implied_offset_m'], 4).tolist()}" if "implied_offset_m" in e else "")
             + (f"  data {data}" if data else "")
         )
     c = report["cuboids"]
