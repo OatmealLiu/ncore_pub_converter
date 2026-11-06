@@ -16,7 +16,7 @@
   ],
   "nominal": {
     "road_depth_m": 0.894,
-    "source": "KITTI setup: Velodyne 1.73 m above the road, Velodyne z 0.836 m in the OXTS frame (the sim KITTI-360 rig uses 0.894 m); provisional 0.91 (spec 03 D7: ego-lane plane -0.922, COM fused plane -0.908 on drive 0003) until measure_rig_origin"
+    "source": "KITTI setup: Velodyne 1.73 m above the road, Velodyne z 0.836 m in the OXTS frame (the sim KITTI-360 rig uses 0.894 m). Before the measurement the default was 0.91 (spec 03 D7: ego-lane plane -0.922, COM fused plane -0.908 on drive 0003); the offset is now the measurement below (measure_rig_origin over the 9 drives)"
   },
   "measurement": {
     "tool": "measure_rig_origin (fused capture-time LiDAR road plane, 4-15 m ring, validator estimate_road_plane)",

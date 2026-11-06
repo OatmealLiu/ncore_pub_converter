@@ -67,7 +67,7 @@ from tools.data_converter.kitti360.utils import (
     read_timestamps_us,
     rigid_from_values,
 )
-from tools.data_converter.validate_sequence import PASS
+from tools.data_converter.validate_sequence import PASS, SequenceValidator
 
 
 def _config(root: str, output_dir: str, sequence_ids: Any, **overrides: Any) -> Kitti360Converter4Config:
@@ -334,8 +334,10 @@ class TestKitti360Converter(unittest.TestCase):
     # --- Rig origin (COM) and segment metadata ----------------------------------
 
     def test_rig_origin_on_road(self):
-        status, message = road_height_status(self.meta)
-        self.assertEqual(status, PASS, message)
+        for meta in self.metas:
+            status, message = road_height_status(meta)
+            print(f"{UPath(meta).stem}: {message}")  # the README quotes the road z of the first two segments of 0003
+            self.assertEqual(status, PASS, message)
         self.assertAlmostEqual(float(self.static[(LIDAR_ID, "rig")][2, 3]), 0.836 + self.h, delta=0.01)
 
     def test_rig_origin_metadata(self):
@@ -385,6 +387,46 @@ class TestKitti360Converter(unittest.TestCase):
             self.assertEqual(meta["label_window"]["policy"], "kitti360_segments")
             for key in ("rig_origin", "converter", "static_classes", "world_global"):
                 self.assertIn(key, meta)
+            # recording holes (frame steps above 1.5 P) and the gap limits, from the raw Velodyne timestamps
+            f0, f1 = info["first_frame"], info["last_frame"]
+            period = info["plan"]["frame_period_us"]
+            steps = np.diff(self.frame_ts_us[f0 : f1 + 1].astype(np.int64))
+            holes = [[f0 + int(i), f0 + int(i) + 1, int(steps[i])] for i in np.flatnonzero(steps > int(1.5 * period))]
+            self.assertEqual(info["time_holes"], holes)
+            limit = max(int(1.5 * period), int(steps.max()) + 1)
+            self.assertEqual((meta["label_window"]["max_label_gap_us"], meta["label_window"]["max_data_gap_us"]),
+                             (limit, limit))  # fmt: skip
+            self.assertEqual(meta["label_window"]["label_period_us"], period)
+
+    def test_cuboid_order_and_label_coverage(self):
+        """One box per (track, timestamp), each track in time order (cuboid_track_ids / cuboid_track_time), the
+        cuboid meta, and the validator's label_coverage on every converted segment"""
+        for meta_path in self.metas:
+            reader = SequenceComponentGroupsReader([UPath(meta_path)])
+            cuboids = list(reader.open_component_readers(CuboidsComponent.Reader).values())[0]
+            observations = list(cuboids.get_observations())
+            keys = [(o.track_id, int(o.timestamp_us)) for o in observations]
+            self.assertEqual(len(keys), len(set(keys)), meta_path)
+            last: Dict[str, int] = {}
+            for track, t in keys:
+                self.assertGreater(t, last.get(track, -1), f"{track} steps back in storage order")
+                last[track] = t
+            info = _json(cuboids.generic_meta_data)["kitti360_cuboids"]
+            self.assertEqual(info["repeated_boxes_dropped"], 0)  # no object of drive 0003 is listed twice
+            self.assertEqual(
+                info["dynamic_observations"] + info["static_observations"] - info["repeated_boxes_dropped"], len(keys)
+            )
+            meta = _json(sequence_generic_meta(meta_path))
+            lidar = reader.open_component_readers(LidarSensorComponent.Reader)[LIDAR_ID]
+            validator = SequenceValidator(meta_path)
+            validator._judge_label_coverage(
+                observations,
+                reader.sequence_timestamp_interval_us,
+                meta["label_window"],
+                {LIDAR_ID: lidar.frames_timestamps_us[:, 1].astype(np.int64)},
+            )
+            check = validator.report.checks[-1]
+            self.assertEqual((check.name, check.status), ("label_coverage", PASS), check.message)
 
     def test_oxts_rows_in_segment(self):
         f0, f1 = _json(sequence_generic_meta(self.meta))["kitti360_frame_range"]

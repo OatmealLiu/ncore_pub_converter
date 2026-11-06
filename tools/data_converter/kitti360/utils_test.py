@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Data-free unit tests for the KITTI-360 converter utilities."""
+"""Data-free unit tests for the KITTI-360 converter utilities and the converter's cuboid and label-window code."""
 
 import dataclasses
 import itertools
@@ -21,13 +21,21 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 
-from typing import Dict, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
 from scipy.spatial.transform import Rotation
 from upath import UPath
 
+from ncore.impl.common.transformations import HalfClosedInterval
+from ncore.impl.data.types import BBox3, CuboidTrackObservation, LabelSource
+from tools.data_converter.kitti360.converter import (
+    Kitti360Converter4,
+    Kitti360Converter4Config,
+    merge_repeated_observations,
+    segment_label_window,
+)
 from tools.data_converter.kitti360.utils import (
     DETECTION_LABELS,
     STATIC_CLASSES,
@@ -37,6 +45,7 @@ from tools.data_converter.kitti360.utils import (
     MeiCalibration,
     SegmentPlanParams,
     box_to_bbox3_array,
+    camera_frame_mask,
     class_id_from_name,
     crop_trajectory,
     decompose_box_transform,
@@ -55,6 +64,7 @@ from tools.data_converter.kitti360.utils import (
     static_box_frames,
     write_segment_table,
 )
+from tools.data_converter.validate_sequence import FAIL, PASS, SequenceValidator
 
 
 def _box_xml(transform: np.ndarray, semantic_id: int = 13, instance_id: int = 7, timestamp: int = -1) -> ET.Element:
@@ -330,6 +340,12 @@ class TestSegmentPlanner(unittest.TestCase):
         frames = np.arange(192, 384)
         ego_xy = np.stack([np.where(frames < 250, 10.0, 200.0), np.zeros(len(frames))], axis=1)
         np.testing.assert_array_equal(static_box_frames(box, frames, ego_xy, 80.0), np.arange(192, 250))
+        # the window end cuts when the ego stays near: frames 192..300 (end_frame inclusive)
+        near = np.zeros((len(frames), 2))
+        np.testing.assert_array_equal(static_box_frames(box, frames, near, 80.0), np.arange(192, 301))
+        # and the window start: a segment starting before frame 10 emits from frame 10
+        early = np.arange(0, 50)
+        np.testing.assert_array_equal(static_box_frames(box, early, np.zeros((50, 2)), 80.0), np.arange(10, 50))
 
     def test_segment_table_roundtrip_and_sha1(self):
         frames = _drive(1000)
@@ -338,8 +354,17 @@ class TestSegmentPlanner(unittest.TestCase):
             path = UPath(tmp) / "kitti360_segments.tsv"
             write_segment_table(path, segments, dropped, {"segment_s": 20.0}, {frames.drive: frames.frame_ts_us})
             back = read_segment_table(path)
-            self.assertEqual([(s.segment_id, s.first_frame, s.last_frame) for s in back],
-                             [(s.segment_id, s.first_frame, s.last_frame) for s in segments])  # fmt: skip
+            # every field the table stores (bridged gaps: only their count; segments_in_run: not; duration: in ms)
+            expected = [
+                dataclasses.replace(
+                    s,
+                    bridged_gaps=(),
+                    segments_in_run=-1,
+                    duration_us=int(round(float(f"{s.duration_us / 1e6:.3f}") * 1e6)),
+                )
+                for s in segments
+            ]
+            self.assertEqual(expected, back)
             self.assertTrue((UPath(str(path) + ".dropped.tsv")).exists())
         sha = plan_sha1(segments)
         changed = list(segments)
@@ -374,6 +399,170 @@ class TestSegmentPlanner(unittest.TestCase):
     def test_static_classes_are_detection_classes(self):
         names = {class_id_from_name(name) for name, _ in DETECTION_LABELS.values()}
         self.assertTrue(set(STATIC_CLASSES) <= names)
+
+    def test_camera_frame_mask(self):
+        """Round-1 F3: an image counts for its frame only with an increasing camera time within 10 ms of the frame's
+        Velodyne time; a timestamps.txt shifted by one line (one frame period) drops every frame"""
+        velo = np.arange(8, dtype=np.int64) * P_US + 1_000_000
+        cam = velo + 3_000  # 3 ms after the Velodyne (measured: <= ~3.4 ms)
+        cam[5] += 8_000  # 11 ms off
+        present = np.ones(8, dtype=bool)
+        present[2] = False
+        mask, max_dt = camera_frame_mask(present, cam[:7], velo)  # no timestamp line for frame 7
+        np.testing.assert_array_equal(mask, [True, True, False, True, True, False, True, False])
+        self.assertEqual(max_dt, 11_000)
+        cam_back = cam[:7].copy()
+        cam_back[4] = cam_back[3] - 1  # camera time not increasing
+        self.assertFalse(camera_frame_mask(present, cam_back, velo)[0][4])
+        shifted, max_dt = camera_frame_mask(present, velo[1:] + 3_000, velo)
+        self.assertFalse(shifted.any())
+        self.assertEqual(max_dt, P_US + 3_000)
+
+    def test_segment_shorter_than_minimum_refused(self):
+        with self.assertRaises(ValueError):
+            SegmentPlanParams(segment_us=5_000_000, min_segment_us=10_000_000)
+        SegmentPlanParams(segment_us=0, min_segment_us=10_000_000)  # 0: one segment per run
+        SegmentPlanParams(segment_us=10_000_000, min_segment_us=10_000_000)
+
+
+def _observation(
+    track: str, t: int, xyz: Tuple[float, float, float] = (5.0, 3.0, 1.0), yaw: float = 0.0
+) -> CuboidTrackObservation:
+    return CuboidTrackObservation(
+        track_id=track,
+        class_id="car",
+        timestamp_us=int(t),
+        reference_frame_id="world_global",
+        reference_frame_timestamp_us=int(t),
+        bbox3=BBox3(centroid=xyz, dim=(4.0, 2.0, 1.5), rot=(0.0, 0.0, float(yaw))),
+        source=LabelSource.EXTERNAL,
+    )
+
+
+class TestSegmentLabelWindow(unittest.TestCase):
+    """R2-S5: the validator's label_coverage on a segment with a sub-second recording hole"""
+
+    def _label_coverage(self, observations, interval, window, ends) -> str:
+        validator = SequenceValidator("unused")
+        validator._judge_label_coverage(observations, interval, window, {"lidar_top": ends})
+        self.assertEqual(validator.report.checks[-1].name, "label_coverage")
+        return validator.report.checks[-1].status
+
+    def test_recording_hole(self):
+        ts = np.arange(200, dtype=np.int64) * P_US + 1_000_000
+        ts[101:] += P_US  # frame 100 -> 101 is 2 P apart (as drive 0009 frames 8842 -> 8843 -> 8844)
+        f0, f1 = 10, 150
+        frames = np.arange(f0, f1 + 1)
+        empty = [int(ts[40])]  # a frame without any box
+        window, holes = segment_label_window(ts, f0, f1, P_US, 10_000_000, empty)
+        self.assertEqual(holes, [[100, 101, 2 * P_US]])
+        self.assertEqual((window["max_label_gap_us"], window["max_data_gap_us"]), (2 * P_US + 1, 2 * P_US + 1))
+        self.assertEqual((window["label_period_us"], window["label_instants"]), (P_US, f1 - f0 + 1))
+        self.assertEqual((window["policy"], window["empty_label_instants_us"]), ("kitti360_segments", empty))
+        # the converter's interval and LiDAR frames: one frame period centred on each frame time
+        interval = HalfClosedInterval.from_start_end(int(ts[f0]) - P_US // 2, int(ts[f1]) - P_US // 2 + P_US)
+        ends = ts[frames] - P_US // 2 + P_US
+        observations = [_observation("a", t) for t in ts[frames] if int(t) not in empty]
+        self.assertEqual(self._label_coverage(observations, interval, window, ends), PASS)
+        # the old fixed limits (1.5 P) FAIL on the hole: label gap and LiDAR data gap
+        old = {**window, "max_label_gap_us": int(1.5 * P_US), "max_data_gap_us": int(1.5 * P_US)}
+        self.assertEqual(self._label_coverage(observations, interval, old, ends), FAIL)
+        # without the hole the limits stay 1.5 P
+        plain, _ = segment_label_window(np.arange(200, dtype=np.int64) * P_US, f0, f1, P_US, 10_000_000, [])
+        self.assertEqual((plain["max_label_gap_us"], plain["max_data_gap_us"]), (int(1.5 * P_US), int(1.5 * P_US)))
+
+
+def _object_xml(index: int, semantic_id: int, instance_id: int, timestamp: int, start: int, end: int, xyz) -> str:
+    M = np.eye(4)
+    M[:3, :3] = np.diag([0.4, 0.4, 6.0] if timestamp < 0 else [4.0, 2.0, 1.5])
+    M[:3, 3] = xyz
+    data = " ".join(f"{v:.9e}" for v in M.flatten())
+    return (
+        f"<object{index}><index>{index}</index><label>x</label><semanticId>{semantic_id}</semanticId>"
+        f"<instanceId>{instance_id}</instanceId><timestamp>{timestamp}</timestamp>"
+        f'<transform type_id="opencv-matrix"><rows>4</rows><cols>4</cols><dt>f</dt><data>{data}</data></transform>'
+        f"<start_frame>{start}</start_frame><end_frame>{end}</end_frame></object{index}>"
+    )
+
+
+class TestRepeatedBoxes(unittest.TestCase):
+    """R2-M2: one observation per (track, timestamp), in time order"""
+
+    DRIVE = "2013_05_28_drive_0009_sync"
+
+    def test_merge_tolerance(self):
+        obs = [_observation("a", 100), _observation("b", 100), _observation("a", 200)]
+        kept, meta = merge_repeated_observations(obs + [_observation("a", 100, xyz=(5.004, 3.0, 1.0))])
+        self.assertEqual([(o.track_id, o.timestamp_us) for o in kept], [("a", 100), ("b", 100), ("a", 200)])
+        self.assertEqual(meta["repeated_boxes_dropped"], 1)
+        self.assertAlmostEqual(meta["max_repeat_offset_m"], 0.004, places=5)
+        self.assertIs(kept[0], obs[0])  # the first box of the pair is kept
+        # 2 cm, or 0.2 deg, apart: not the same box; no repeat at all: nothing dropped
+        with self.assertRaisesRegex(ValueError, "track a at 100 us"):
+            merge_repeated_observations(obs + [_observation("a", 100, xyz=(5.02, 3.0, 1.0))])
+        with self.assertRaisesRegex(ValueError, "0.20 deg"):
+            merge_repeated_observations(obs + [_observation("a", 100, yaw=np.radians(0.2))])
+        self.assertEqual(merge_repeated_observations(obs)[1]["repeated_boxes_dropped"], 0)
+
+    def _cuboids(self, objects: List[str]):
+        with tempfile.TemporaryDirectory() as tmp:
+            xml = UPath(tmp) / "data_3d_bboxes" / "train" / f"{self.DRIVE}.xml"
+            xml.parent.mkdir(parents=True)
+            xml.write_text('<?xml version="1.0"?><opencv_storage>' + "".join(objects) + "</opencv_storage>")
+            config = Kitti360Converter4Config(
+                root_dir=tmp,
+                output_dir=f"{tmp}/out",
+                no_cameras=True,
+                camera_ids=None,
+                no_lidars=True,
+                lidar_ids=None,
+                no_radars=True,
+                radar_ids=None,
+                verbose=False,
+                debug=False,
+                debug_port=5678,
+                zarr_format=2,
+            )
+            ts = np.arange(40, dtype=np.int64) * P_US + 1_000_000
+            poses = np.tile(np.eye(4, dtype=np.float32), (40, 1, 1))  # ego at the origin: every box is near
+            return Kitti360Converter4(config)._cuboid_observations(
+                self.DRIVE, np.arange(10, 31), ts, poses, ts.astype(np.uint64), np.eye(4)
+            ), ts
+
+    def test_overlapping_windows_and_xml_order(self):
+        # a pole (global id 17005) listed in two annotation windows that overlap at frames 18-20, and a car (26003)
+        # whose boxes are listed out of frame order (25, 12, 13; frame 35 lies outside the segment 10..30)
+        objects = [
+            _object_xml(1, 21, 5, -1, 10, 20, (5.0, 3.0, 1.0)),
+            _object_xml(2, 13, 3, 25, 25, 25, (9.0, 0.0, 0.8)),
+            _object_xml(3, 21, 5, -1, 18, 30, (5.0, 3.0, 1.0)),
+            _object_xml(4, 13, 3, 12, 12, 12, (1.0, 0.0, 0.8)),
+            _object_xml(5, 13, 3, 13, 13, 13, (1.5, 0.0, 0.8)),
+            _object_xml(6, 13, 3, 35, 35, 35, (12.0, 0.0, 0.8)),
+        ]
+        (observations, empty, meta), ts = self._cuboids(objects)
+        keys = [(o.track_id, o.timestamp_us) for o in observations]
+        self.assertEqual(len(keys), len(set(keys)))  # one observation per (track, timestamp)
+        pole = [t for k, t in keys if k == "17005"]
+        car = [t for k, t in keys if k == "26003"]
+        self.assertEqual(pole, [int(t) for t in ts[10:31]])
+        self.assertEqual(car, [int(ts[12]), int(ts[13]), int(ts[25])])  # storage order is time order
+        self.assertEqual([o.timestamp_us for o in observations], sorted(o.timestamp_us for o in observations))
+        self.assertEqual(empty, [])
+        self.assertEqual(
+            {k: meta[k] for k in ("dynamic_observations", "static_observations", "repeated_boxes_dropped")},
+            {"dynamic_observations": 3, "static_observations": 24, "repeated_boxes_dropped": 3},
+        )
+        self.assertEqual(meta["tracks_reordered_by_time"], 1)  # the car
+        self.assertEqual(meta["max_repeat_offset_m"], 0.0)
+
+    def test_overlapping_windows_with_different_boxes_raise(self):
+        objects = [
+            _object_xml(1, 21, 5, -1, 10, 20, (5.0, 3.0, 1.0)),
+            _object_xml(2, 21, 5, -1, 18, 30, (5.05, 3.0, 1.0)),  # 5 cm apart
+        ]
+        with self.assertRaisesRegex(ValueError, "3 boxes repeat their track's timestamp"):
+            self._cuboids(objects)
 
 
 if __name__ == "__main__":

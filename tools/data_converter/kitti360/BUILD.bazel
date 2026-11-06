@@ -89,15 +89,18 @@ pytest_test(
     ],
 )
 
-# Data-free unit tests (runs in CI)
+# Data-free unit tests (runs in CI): utilities, and the converter's cuboid / label-window code on synthetic input
 pytest_test(
     name = "pytest_utils",
     srcs = ["utils_test.py"],
     python_versions = ["3.11"],
     deps = [
+        ":pylib",
         ":pylib_utils",
         requirement("numpy"),
         requirement("scipy"),
         requirement("universal_pathlib"),
+        "//ncore:pylib",
+        "//tools/data_converter:pylib_validate_sequence",
     ],
 )

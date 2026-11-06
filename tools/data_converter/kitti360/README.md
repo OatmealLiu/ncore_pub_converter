@@ -57,7 +57,7 @@ bazel run //tools/data_converter/kitti360 -- \
 | `--profile` | separate-sensors | Component group assignment profile |
 | `--sequence-meta/--no-sequence-meta` | enabled | Generate sequence meta JSON |
 | `--max-frames` | None | Convert at most this many frames of each segment (smoke tests) |
-| `--segment-seconds` | 20 | Segment length (0: one segment per run) |
+| `--segment-seconds` | 20 | Segment length (0: one segment per run; otherwise at least `--min-segment-seconds`) |
 | `--min-segment-seconds` | 10 | Shorter tails merge into the previous segment; shorter runs are dropped |
 | `--max-pose-gap-seconds` | 1.0 | Bridge pose gaps up to this length with explicit poses; split the drive at longer ones |
 | `--gap-interpolation` | oxts-speed | Poses inside bridged gaps: timed by the OXTS speed along the chord, or `linear` in time |
@@ -83,7 +83,12 @@ Drives are long (1,031-14,056 frames at 9.56 Hz), so each is cut into ~20 s segm
 id `<drive>_<first frame:06d>` (e.g. `2013_05_28_drive_0003_sync_000002`). A frame is usable when its Velodyne
 timestamp increases, it is posed or inside a bridged pose gap (consecutive posed frames at most
 `--max-pose-gap-seconds` apart: KITTI-360 keeps a pose only every ~0.2 m, so slow driving leaves short gaps),
-its scan and all camera images exist, and it lies inside the KITTI-360 annotation windows. Runs of usable
+its scan and all camera images exist (with camera timestamps increasing and within 10 ms of the Velodyne timestamp,
+the camera trigger time: a line offset in a `timestamps.txt` would otherwise shift every camera time; measured <= 3.4
+ms on 8 drives, while drive 0009 exceeds 5 ms only on the first frame after a recording hole: up to 7.3 ms in
+segments, and 13.6 ms at frame 10634, which lies outside every segment and is dropped as `missing_camera`;
+`--plan-only` prints the maximum per camera), and
+it lies inside the KITTI-360 annotation windows. Runs of usable
 frames (a longer pose gap, i.e. more than 1 s between posed frames, ends a run) are cut into 20 s windows from the
 run start; a tail below 10 s merges into the previous segment (so segments last 10-30 s) and a run below 10 s is
 dropped. A sub-second recording hole between consecutive frames (e.g. drive 0009, frames 8842-8844: 203 and 208 ms
@@ -93,8 +98,12 @@ Segments and dropped frame ranges (with a reason: `before_first_pose`, `pose_gap
 `missing_camera:<id>`, `unlabelled`, `short_run`, ...) partition each drive (`--plan-only` writes both tables).
 The metadata records the segment (`kitti360_segment`: frames, run, bridged gaps, cuts, plan parameters and
 `plan_sha1`) and `label_window` (policy `kitti360_segments`); every sensor records `frame_accounting` (window
-`segment`). A whole-drive request resumes (finished segments are skipped) and writes
-`<output>/_done/<drive>.json`. Drive 0003 gives 5 segments (frames 2-193, 194-384, 385-575, 576-766, 767-1009).
+`segment`). `kitti360_segment.bridged_pose_gaps` lists every gap the segment's trajectory bridges, including one that
+ends at the segment's first frame or starts at its last: the trajectory takes the nearest posed frame on each side
+and is cut to the sequence interval, which reaches half a frame period beyond the first and last frames. So it can
+list a gap more at each end than the plan row's `bridged_gaps`. A whole-drive request resumes (finished segments are
+skipped) and writes `<output>/_done/<drive>.json`. Drive 0003 gives 5 segments (frames 2-193, 194-384, 385-575,
+576-766, 767-1009).
 
 ## Sensor Assumptions
 
@@ -102,8 +111,9 @@ The metadata records the segment (`kitti360_segment`: frames, run, bridged gaps,
   z down) in the KITTI-360 world for a subset of frames. Pose times are the frames'
   Velodyne timestamps. The pose is re-axed to x forward, y left, z up; the stored rig is that OXTS frame moved
   straight down onto the road by the dataset constant of `rig_origin.json` (recorded in the sequence meta
-  `rig_origin`; extrinsic z grows by the offset, sensor and box poses in `world_global` are unchanged; road at
-  z +0.000 / -0.014 m on the first two segments of drive 0003). Frames inside a bridged pose gap get explicit
+  `rig_origin`; extrinsic z grows by the offset, sensor and box poses in `world_global` are unchanged; with -0.93 m
+  the road lies at z +0.021 / +0.004 m on the first two segments of drive 0003, and at +0.019 / -0.016 m on segments
+  `_008662` / `_008849` of drive 0009). Frames inside a bridged pose gap get explicit
   poses along the chord between the posed frames, timed by the OXTS speed (linear in time where an OXTS row is
   missing). Pose rows whose
   down axis is tilted by more than 30 deg are dropped (this removes the corrupt first row of
@@ -140,6 +150,14 @@ The metadata records the segment (`kitti360_segment`: frames, run, bridged gaps,
   `[start_frame, end_frame]` window and within `--static-box-radius-m` of the ego. The track id is
   `label_id * 1000 + instance_id` (kitti360Scripts' global id). Only the 19 box-detection classes are
   kept (`car`, `truck`, `bus`, `person`, `rider`, `bicycle`, `pole`, `traffic_sign`, `lamp`, ...).
+  A track holds one box per timestamp: a box that repeats its track's box at the same frame (an object listed in
+  two overlapping annotation windows) is dropped when both agree within 1 cm and 0.1 deg, and any other repeat
+  raises. The boxes are stored in time order (a stable sort): the XML does not always list a dynamic object's boxes
+  in frame order (876 tracks in 194 of the 338 segments, e.g. car 26699 of drive 0009 stepped back 3.1 s in segment
+  `_008849`), and readers and the validator's `cuboid_track_time` check take the storage order as a track's order.
+  The cuboid component records `kitti360_cuboids` (dynamic / static observations, repeated boxes dropped, tracks put
+  in time order). A scan of all 338 segments with the converter's code (2026-11-06) found no object listed twice in
+  any of the 9 drives (no box dropped) and, after the sort, no track stepping back or holding two boxes at one time.
 
 ## Coordinate frames
 

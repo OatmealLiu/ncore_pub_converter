@@ -33,7 +33,7 @@ import hashlib
 import re
 import xml.etree.ElementTree as ET
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -71,6 +71,12 @@ T_POSE_RIG = np.diag([1.0, -1.0, -1.0, 1.0])
 # poses.txt row of 2013_05_28_drive_0004_sync is ~73 deg off its successor; py123d
 # kitti360_parser.py:598-599 special-cases it).
 MAX_POSE_TILT_DEG = 30.0
+
+# A camera image belongs to its frame only if the camera timestamp lies within this of the frame's Velodyne timestamp
+# (the camera trigger time): a line offset in a timestamps.txt would otherwise shift every camera time silently.
+# Measured over all frames: <= 3.4 ms on 8 drives; drive 0009 exceeds 5 ms only on the first frame after a recording
+# hole (8843: 5.0 ms, 8874: 7.3 ms, both in segments; 10634: 13.6 ms after an 847 ms hole, outside every segment)
+CAMERA_FRAME_SYNC_US = 10_000
 
 # --- Labels ------------------------------------------------------------------------
 # KITTI-360 kittiId (the XML ``semanticId``) -> (label name, label id) for the classes py123d treats
@@ -580,6 +586,13 @@ class SegmentPlanParams:
     min_segment_us: int = 10_000_000
     max_pose_gap_us: int = 1_000_000
 
+    def __post_init__(self) -> None:
+        # windows shorter than the minimum would give segments below it (segments last [min, segment + min))
+        if 0 < self.segment_us < self.min_segment_us:
+            raise ValueError(
+                f"segment length {self.segment_us / 1e6} s is below the minimum segment {self.min_segment_us / 1e6} s"
+            )
+
 
 @dataclass(frozen=True, eq=False)
 class DriveFrames:
@@ -588,10 +601,29 @@ class DriveFrames:
     drive: str
     frame_ts_us: np.ndarray  # [N] int64, index = frame index
     lidar: np.ndarray  # [N] bool: .bin present
-    cameras: Dict[str, np.ndarray]  # camera_id -> [N] bool: image + timestamp line present (increasing)
+    cameras: Dict[str, np.ndarray]  # camera_id -> [N] bool: image + timestamp line (increasing, synced) present
     posed_frames: np.ndarray  # [P] int64 sorted, after the plausibility / increasing-time filters
     labelled: Optional[np.ndarray]  # [N] bool, None = no label trimming
     coverage_source: str  # "semantic-windows" | "static-boxes" | "none"
+    camera_max_dt_us: Dict[str, int] = field(default_factory=dict)  # camera_id -> max |camera - Velodyne time|
+
+
+def camera_frame_mask(
+    present: np.ndarray, camera_ts_us: np.ndarray, frame_ts_us: np.ndarray, max_dt_us: Optional[int] = None
+) -> Tuple[np.ndarray, int]:
+    """[N] bool: frames with an image and a timestamp line whose camera time increases and lies within ``max_dt_us``
+    (default ``CAMERA_FRAME_SYNC_US``) of the frame's Velodyne time; and the largest |camera - Velodyne time| over the
+    frames with both"""
+    max_dt_us = CAMERA_FRAME_SYNC_US if max_dt_us is None else max_dt_us
+    n = len(frame_ts_us)
+    m = min(n, len(camera_ts_us))
+    cam = np.asarray(camera_ts_us[:m], dtype=np.int64)
+    ok = np.zeros(n, dtype=bool)
+    ok[:m] = True  # a timestamp line
+    ok[1:m] &= np.diff(cam) > 0
+    dt = np.abs(cam - np.asarray(frame_ts_us[:m], dtype=np.int64))
+    ok[:m] &= dt <= max_dt_us
+    return np.asarray(present, dtype=bool) & ok, int(dt.max()) if m else 0
 
 
 @dataclass(frozen=True)
@@ -926,16 +958,13 @@ def read_drive_frames(
 
     lidar = present(list_frame_indices(velodyne / "data", ".bin"))
     camera_masks: Dict[str, np.ndarray] = {}
+    camera_max_dt: Dict[str, int] = {}
     for camera_id, (folder, subdir) in cameras.items():
         cam_dir = root_dir / "data_2d_raw" / drive / folder
-        mask = present(list_frame_indices(cam_dir / subdir, ".png"))
-        cam_ts = read_timestamps_us(cam_dir / "timestamps.txt")
-        has_ts = np.zeros(n, dtype=bool)
-        has_ts[: min(n, len(cam_ts))] = True
-        increasing = np.ones(n, dtype=bool)
-        m = min(n, len(cam_ts))
-        increasing[1:m] = np.diff(cam_ts[:m]) > 0
-        camera_masks[camera_id] = mask & has_ts & increasing
+        images = present(list_frame_indices(cam_dir / subdir, ".png"))
+        camera_masks[camera_id], camera_max_dt[camera_id] = camera_frame_mask(
+            images, read_timestamps_us(cam_dir / "timestamps.txt"), frame_ts
+        )
 
     pose_frames, T_world_pose = read_poses(root_dir / "data_poses" / drive / "poses.txt")
     posed, _ = valid_pose_rows(pose_frames, T_world_pose, frame_ts)
@@ -953,4 +982,4 @@ def read_drive_frames(
             windows = static_box_coverage(read_boxes(root_dir / "data_3d_bboxes" / bbox_set / f"{drive}.xml"))
             source = "static-boxes"
         labelled = coverage_mask(windows, n)
-    return DriveFrames(drive, frame_ts, lidar, camera_masks, posed, labelled, source)
+    return DriveFrames(drive, frame_ts, lidar, camera_masks, posed, labelled, source, camera_max_dt)

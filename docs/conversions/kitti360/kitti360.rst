@@ -55,7 +55,10 @@ Cuboids
 World-frame boxes from ``data_3d_bboxes/train`` are stored relative to ``world_global`` with full
 rotation. Dynamic objects have one box per frame; static objects have one box per drive that is
 emitted for the segment frames inside its visibility window and near the ego. Only the 19 box-detection
-classes are kept; track ids are the same in every segment of a drive.
+classes are kept; track ids are the same in every segment of a drive. Every track holds one box per timestamp (a
+box repeated at one frame by overlapping annotation windows is dropped when both agree within 1 cm and 0.1 deg;
+any other repeat stops the conversion), and the boxes are stored in time order, since the XML does not always list
+a dynamic object's boxes in frame order.
 
 Usage
 -----

@@ -23,12 +23,13 @@ import logging
 import shutil
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional, Tuple, cast
+from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, cast
 
 import click
 import numpy as np
 import tqdm
 
+from scipy.spatial.transform import Rotation
 from upath import UPath
 
 from ncore.impl.common.transformations import HalfClosedInterval, PoseInterpolator, se3_inverse
@@ -110,6 +111,10 @@ from tools.data_converter.kitti360.utils import (
 # Drop degenerate returns only (the nearest Velodyne returns are at ~1.8 m).
 MIN_RANGE_M = 0.1
 
+# Boxes of one track at one timestamp collapse into one observation only when they agree within these
+REPEATED_BOX_MAX_OFFSET_M = 0.01
+REPEATED_BOX_MAX_ANGLE_DEG = 0.1
+
 RIG_ORIGIN_JSON = UPath(__file__).parent / "rig_origin.json"
 
 # KITTI-360 folder and image subfolder per camera
@@ -176,6 +181,110 @@ class DrivePlan:
     sha1: str
     params: SegmentPlanParams
     by_id: Dict[str, Kitti360Segment] = field(default_factory=dict)
+
+
+@dataclass
+class SegmentContext:
+    """What a segment's conversion derives before writing anything: plan row, frames, sensors, interval, poses"""
+
+    drive: str
+    plan: DrivePlan
+    seg: Kitti360Segment
+    frames: np.ndarray  # segment frame indices (cut to max_frames)
+    sweep_us: int
+    camera_ids: List[str]
+    lidar_ids: List[str]
+    camera_ts_us: Dict[str, np.ndarray]
+    interval: HalfClosedInterval
+    T_world_world_global: np.ndarray  # first rig pose (KITTI-360 world, float64): the world -> world_global anchor
+    T_world_global_world: np.ndarray
+    T_rig_world: np.ndarray  # [N, 4, 4] float32 rig -> world (relative to the anchor), source rig frame
+    pose_timestamps_us: np.ndarray
+    gap_meta: List[List[Any]]  # bridged gaps [a, b, t_b - t_a, method]
+
+
+def segment_label_window(
+    frame_ts_us: np.ndarray, f0: int, f1: int, period_us: int, min_segment_us: int, empty_instants_us: List[int]
+) -> Tuple[Dict[str, Any], List[List[int]]]:
+    """Sequence meta ``label_window`` of the segment frames f0..f1 (every frame is an annotation instant) and the
+    segment's recording holes: a sub-second hole stays inside its segment, widens the label and data gap limits to
+    the largest frame step and is listed (``segment_time_limits``)."""
+    run = LabelRun(
+        first_us=int(frame_ts_us[f0]), last_us=int(frame_ts_us[f1]), instants=f1 - f0 + 1, period_us=period_us
+    )
+    gap_limit_us, time_holes = segment_time_limits(frame_ts_us, f0, f1, period_us)
+    window = label_window_meta(
+        run,
+        int(frame_ts_us[0]),
+        int(frame_ts_us[-1]),
+        max_label_gap_us=gap_limit_us,
+        min_labelled_s=min_segment_us / 1e6,
+        policy="kitti360_segments",
+        empty_label_instants_us=empty_instants_us,
+        max_data_gap_us=gap_limit_us,
+    )
+    return window, time_holes
+
+
+def box_difference(a: BBox3, b: BBox3) -> Tuple[float, float]:
+    """(largest centre or extent difference in m, rotation angle between the boxes in deg)"""
+    va, vb = a.to_array().astype(np.float64), b.to_array().astype(np.float64)
+    offset_m = max(float(np.linalg.norm(va[:3] - vb[:3])), float(np.abs(va[3:6] - vb[3:6]).max()))
+    angle = (Rotation.from_euler("xyz", va[6:9]).inv() * Rotation.from_euler("xyz", vb[6:9])).magnitude()
+    return offset_m, float(np.degrees(angle))
+
+
+def merge_repeated_observations(
+    observations: Sequence[CuboidTrackObservation],
+    max_offset_m: float = REPEATED_BOX_MAX_OFFSET_M,
+    max_angle_deg: float = REPEATED_BOX_MAX_ANGLE_DEG,
+) -> Tuple[List[CuboidTrackObservation], Dict[str, Any]]:
+    """One observation per (track, timestamp), in input order.
+
+    A box that repeats an earlier box of its track at the same timestamp (an object listed in two overlapping
+    annotation windows) is dropped when both agree within ``max_offset_m`` (centre and extents) and
+    ``max_angle_deg``; any other repeat raises ``ValueError``: two different boxes of one object at one instant
+    cannot both be stored (``cuboid_track_ids`` and ``cuboid_track_time`` FAIL on equal stamps) and neither can be
+    preferred. Returns the kept observations and the counts for the cuboid meta."""
+    first: Dict[Tuple[str, int], CuboidTrackObservation] = {}
+    kept: List[CuboidTrackObservation] = []
+    dropped = 0
+    worst = [0.0, 0.0]  # offset m, angle deg of the dropped repeats
+    conflicts: List[str] = []
+    for o in observations:
+        key = (o.track_id, int(o.timestamp_us))
+        if key not in first:
+            first[key] = o
+            kept.append(o)
+            continue
+        offset_m, angle_deg = box_difference(first[key].bbox3, o.bbox3)
+        if offset_m <= max_offset_m and angle_deg <= max_angle_deg:
+            dropped += 1
+            worst = [max(worst[0], offset_m), max(worst[1], angle_deg)]
+        else:
+            conflicts.append(f"track {key[0]} at {key[1]} us: {offset_m:.3f} m / {angle_deg:.2f} deg apart")
+    if conflicts:
+        raise ValueError(
+            f"{len(conflicts)} boxes repeat their track's timestamp with a different box (tolerance {max_offset_m} m "
+            f"/ {max_angle_deg} deg): {conflicts[:5]}"
+        )
+    return kept, {
+        "repeated_boxes_dropped": dropped,
+        "repeat_tolerance": {"max_offset_m": max_offset_m, "max_angle_deg": max_angle_deg},
+        "max_repeat_offset_m": worst[0],
+        "max_repeat_angle_deg": worst[1],
+    }
+
+
+def tracks_out_of_time_order(observations: Sequence[CuboidTrackObservation]) -> List[str]:
+    """Tracks whose observations step back in time in the given order"""
+    last: Dict[str, int] = {}
+    out: Dict[str, None] = {}
+    for o in observations:
+        if o.track_id in last and int(o.timestamp_us) < last[o.track_id]:
+            out[o.track_id] = None
+        last[o.track_id] = max(int(o.timestamp_us), last.get(o.track_id, int(o.timestamp_us)))
+    return list(out)
 
 
 def _camera_dirs(config: Kitti360Converter4Config) -> Dict[str, Tuple[str, str]]:
@@ -270,11 +379,13 @@ def write_plan(config: Kitti360Converter4Config, drives: List[str], path: UPath)
         for d in plan.dropped:
             reasons[d.reason] = reasons.get(d.reason, 0) + d.last_frame - d.first_frame + 1
         gaps = {g for s in plan.segments for g in s.bridged_gaps}
+        sync = ", ".join(f"{c} {dt / 1e3:.1f}" for c, dt in sorted(plan.frames.camera_max_dt_us.items()))
         click.echo(
             f"{plan.frames.drive}: {len(plan.frames.frame_ts_us)} frames, "
             f"{sum(s.last_frame - s.first_frame + 1 for s in plan.segments)} in {len(plan.segments)} segments, "
             f"period {plan.period_us} us, coverage {plan.frames.coverage_source}, bridged gaps {len(gaps)} "
-            f"(longest {max((g[2] for g in gaps), default=0) / 1e3:.0f} ms), dropped {reasons}"
+            f"(longest {max((g[2] for g in gaps), default=0) / 1e3:.0f} ms), dropped {reasons}; "
+            f"max |camera - Velodyne time| ms: {sync}"
         )
     # scans the plan uses that are empty or not a multiple of 16 bytes
     for plan in plans:
@@ -402,33 +513,29 @@ class Kitti360Converter4(FileBasedDataConverter):
     # Segment conversion
     # -------------------------------------------------------------------------
 
-    def convert_sequence(self, sequence_id: str) -> None:
-        """Convert one segment (``<drive>_<first frame:06d>``) to NCore V4 format."""
+    def _segment_context(self, sequence_id: str) -> SegmentContext:
+        """The segment's plan row, frames, active sensors, interval and trajectory (reads no sensor data)"""
         drive, _ = parse_segment_id(sequence_id)
         plan = drive_plan(self.config, drive)
         if sequence_id not in plan.by_id:
             raise ValueError(f"{sequence_id} is not a segment of {drive}; segments: {list(plan.by_id)[:5]}")
         seg = plan.by_id[sequence_id]
-        root = self.root_dir
-        self.logger.info(f"Converting KITTI-360 segment {sequence_id} (frames {seg.first_frame}..{seg.last_frame})")
 
         frames = np.arange(seg.first_frame, seg.last_frame + 1)
         if self.max_frames is not None:
             frames = frames[: self.max_frames]
         f0, f1 = int(frames[0]), int(frames[-1])
         frame_ts_us = plan.frames.frame_ts_us
-        period = plan.period_us
-        sweep_us = self.velodyne_sweep_us if self.velodyne_sweep_us > 0 else period
+        sweep_us = self.velodyne_sweep_us if self.velodyne_sweep_us > 0 else plan.period_us
 
         # --- Active sensors + segment frames -----------------------------------------------
         all_cameras = {**CAMERA_MAP, **(FISHEYE_CAMERA_MAP if self.fisheye else {})}
         camera_ids = self.get_active_camera_ids(list(all_cameras))
         lidar_ids = self.get_active_lidar_ids([LIDAR_ID])
-        lidar_dir = root / "data_3d_raw" / drive / "velodyne_points"
         camera_ts_us: Dict[str, np.ndarray] = {}
         for camera_id in camera_ids:
             camera_ts_us[camera_id] = read_timestamps_us(
-                root / "data_2d_raw" / drive / all_cameras[camera_id] / "timestamps.txt"
+                self.root_dir / "data_2d_raw" / drive / all_cameras[camera_id] / "timestamps.txt"
             )
 
         # --- Sequence interval: LiDAR windows of one frame period + camera times -----------
@@ -440,15 +547,57 @@ class Kitti360Converter4(FileBasedDataConverter):
             bounds += [int(camera_ts_us[camera_id][f0]), int(camera_ts_us[camera_id][f1])]
         if not bounds:
             bounds = [int(frame_ts_us[f0]), int(frame_ts_us[f1]) + 1]
-        sequence_timestamp_interval_us = HalfClosedInterval.from_start_end(min(bounds), max(bounds))
+        interval = HalfClosedInterval.from_start_end(min(bounds), max(bounds))
 
         # --- Segment trajectory in the source rig frame (KITTI-360 world) --------------------
-        T_world_rig_k360, pose_timestamps_us, gap_meta = self._segment_trajectory(
-            drive, plan, f0, f1, sequence_timestamp_interval_us
-        )
+        T_world_rig_k360, pose_timestamps_us, gap_meta = self._segment_trajectory(drive, plan, f0, f1, interval)
         T_world_world_global = T_world_rig_k360[0].copy()
         T_world_global_world = se3_inverse(T_world_world_global)
-        T_rig_world = (T_world_global_world @ T_world_rig_k360).astype(np.float32)
+        return SegmentContext(
+            drive=drive,
+            plan=plan,
+            seg=seg,
+            frames=frames,
+            sweep_us=sweep_us,
+            camera_ids=camera_ids,
+            lidar_ids=lidar_ids,
+            camera_ts_us=camera_ts_us,
+            interval=interval,
+            T_world_world_global=T_world_world_global,
+            T_world_global_world=T_world_global_world,
+            T_rig_world=(T_world_global_world @ T_world_rig_k360).astype(np.float32),
+            pose_timestamps_us=pose_timestamps_us,
+            gap_meta=gap_meta,
+        )
+
+    def segment_cuboids(self, sequence_id: str) -> Tuple[List[CuboidTrackObservation], List[int], Dict[str, Any]]:
+        """The segment's cuboid observations as ``convert_sequence`` stores them (before the rig origin moves
+        ``rig``-referenced boxes; KITTI-360 boxes are in ``world_global``), its label instants without a box and the
+        cuboid meta. Reads the plan, poses and boxes only (scans of all segments)."""
+        ctx = self._segment_context(sequence_id)
+        return self._cuboid_observations(
+            ctx.drive,
+            ctx.frames,
+            ctx.plan.frames.frame_ts_us,
+            ctx.T_rig_world,
+            ctx.pose_timestamps_us,
+            ctx.T_world_global_world,
+        )
+
+    def convert_sequence(self, sequence_id: str) -> None:
+        """Convert one segment (``<drive>_<first frame:06d>``) to NCore V4 format."""
+        ctx = self._segment_context(sequence_id)
+        drive, plan, seg, frames = ctx.drive, ctx.plan, ctx.seg, ctx.frames
+        root = self.root_dir
+        self.logger.info(f"Converting KITTI-360 segment {sequence_id} (frames {seg.first_frame}..{seg.last_frame})")
+        f0, f1 = int(frames[0]), int(frames[-1])
+        frame_ts_us = plan.frames.frame_ts_us
+        sweep_us = ctx.sweep_us
+        camera_ids, lidar_ids, camera_ts_us = ctx.camera_ids, ctx.lidar_ids, ctx.camera_ts_us
+        lidar_dir = root / "data_3d_raw" / drive / "velodyne_points"
+        sequence_timestamp_interval_us = ctx.interval
+        T_world_world_global, T_world_global_world = ctx.T_world_world_global, ctx.T_world_global_world
+        T_rig_world, pose_timestamps_us, gap_meta = ctx.T_rig_world, ctx.pose_timestamps_us, ctx.gap_meta
 
         # --- Calibration --------------------------------------------------------------------
         calib_dir = root / "calibration"
@@ -459,7 +608,7 @@ class Kitti360Converter4(FileBasedDataConverter):
         T_lidar_rig = (T_rig_pose @ cam_to_pose["image_00"] @ se3_inverse(T_cam00_velo)).astype(np.float32)
 
         # --- Cuboids (before the writer: empty label instants go into the sequence meta) ----
-        observations, empty_instants = self._cuboid_observations(
+        observations, empty_instants, cuboid_meta = self._cuboid_observations(
             drive, frames, frame_ts_us, T_rig_world, pose_timestamps_us, T_world_global_world
         )
 
@@ -477,11 +626,10 @@ class Kitti360Converter4(FileBasedDataConverter):
             camera_labels_ids=[],
             profile=self.component_group_profile,
         )
-        run = LabelRun(
-            first_us=int(frame_ts_us[f0]), last_us=int(frame_ts_us[f1]), instants=f1 - f0 + 1, period_us=period
-        )
         # sub-second recording holes stay inside a segment: they widen its gap limits and are listed
-        gap_limit_us, time_holes = segment_time_limits(frame_ts_us, f0, f1, period)
+        label_window, time_holes = segment_label_window(
+            frame_ts_us, f0, f1, plan.period_us, plan.params.min_segment_us, empty_instants
+        )
         store_writer = SequenceComponentGroupsWriter(
             output_dir_path=self.output_dir / sequence_id,
             store_base_name=sequence_id,
@@ -498,16 +646,7 @@ class Kitti360Converter4(FileBasedDataConverter):
                     **self._segment_meta(plan, seg, f0, f1, sweep_us, camera_ids, gap_meta),
                     "time_holes": time_holes,
                 },
-                "label_window": label_window_meta(
-                    run,
-                    int(frame_ts_us[0]),
-                    int(frame_ts_us[-1]),
-                    max_label_gap_us=gap_limit_us,
-                    min_labelled_s=plan.params.min_segment_us / 1e6,
-                    policy="kitti360_segments",
-                    empty_label_instants_us=empty_instants,
-                    max_data_gap_us=gap_limit_us,
-                ),
+                "label_window": label_window,
                 **sequence_meta_extras(
                     provenance=self.provenance, rig_origin=rig_origin, static_classes=STATIC_CLASSES
                 ),
@@ -587,6 +726,7 @@ class Kitti360Converter4(FileBasedDataConverter):
                 CuboidsComponent.Writer,
                 "default",
                 component_groups.cuboid_track_observations_component_group,
+                {"kitti360_cuboids": cuboid_meta},
             ).store_observations(rig_origin.cuboid_observations(observations))
 
         # --- Finalize -----------------------------------------------------------------------
@@ -868,14 +1008,16 @@ class Kitti360Converter4(FileBasedDataConverter):
         T_rig_world: np.ndarray,
         pose_timestamps_us: np.ndarray,
         T_world_global_world: np.ndarray,
-    ) -> Tuple[List[CuboidTrackObservation], List[int]]:
+    ) -> Tuple[List[CuboidTrackObservation], List[int], Dict[str, Any]]:
         """Dynamic boxes at their frame and static boxes at the segment frames inside their window near the ego,
-        relative to world_global; also the segment frame times without any box."""
+        relative to world_global, one per (track, timestamp) and in time order; also the segment frame times without
+        any box and the cuboid meta (``kitti360_cuboids``: observation counts, repeated boxes dropped, tracks whose
+        XML order was not their time order)."""
         bbox_path = self.root_dir / "data_3d_bboxes" / self.bbox_set / f"{drive}.xml"
         frame_ts = frame_ts_us[frames]
         if not bbox_path.exists():
             self.logger.info(f"No 3D boxes at {bbox_path}")
-            return [], [int(t) for t in frame_ts]
+            return [], [int(t) for t in frame_ts], {}
         boxes: List[Kitti360Box] = _cached_boxes(str(bbox_path))
         frame_ts_of = dict(zip(frames.tolist(), frame_ts.tolist()))
         T_world_global_rig = se3_inverse(T_world_global_world) @ PoseInterpolator(
@@ -907,13 +1049,27 @@ class Kitti360Converter4(FileBasedDataConverter):
                         source=LabelSource.EXTERNAL,
                     )
                 )
+        # one box per (track, timestamp): an object listed in two overlapping annotation windows would repeat its box
+        # at the overlap frames (no object is listed twice in the 9 drives; a repeat that differs raises)
+        observations, meta = merge_repeated_observations(observations)
+        # time order (stable): boxes are emitted in XML order, and a dynamic object's boxes are not always listed in
+        # frame order (876 tracks in 194 of the 338 segments, e.g. car 26699 of drive 0009 stepped back 3.1 s in
+        # segment 008849); storage order is the track order that readers and cuboid_track_time use
+        reordered = tracks_out_of_time_order(observations)
+        observations.sort(key=lambda o: o.timestamp_us)
         labelled = {o.timestamp_us for o in observations}
         empty = [int(t) for t in frame_ts if int(t) not in labelled]
-        self.logger.info(f"{n_dynamic} dynamic and {n_static} static cuboid observations, {len(empty)} empty frames")
-        # time order (stable): a static object's globalId can appear in several annotation windows, and its boxes are
-        # emitted window by window, so without the sort a track could step back in time in storage order
-        observations.sort(key=lambda o: o.timestamp_us)
-        return observations, empty
+        self.logger.info(
+            f"{n_dynamic} dynamic and {n_static} static cuboid observations, {meta['repeated_boxes_dropped']} repeated "
+            f"boxes dropped, {len(reordered)} tracks put in time order, {len(empty)} empty frames"
+        )
+        meta = {
+            "dynamic_observations": n_dynamic,
+            "static_observations": n_static,
+            **meta,
+            "tracks_reordered_by_time": len(reordered),
+        }
+        return observations, empty, meta
 
 
 @functools.lru_cache(maxsize=4)
