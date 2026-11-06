@@ -53,8 +53,12 @@ bazel run //tools/data_converter/argoverse2 -- \
 
 - **Rig**: the AV2 egovehicle frame has its origin at the rear-axle centre at axle height (x forward, y left,
   z up). The stored rig is that frame moved straight down onto the road by the dataset constant of
-  `rig_origin.json` (measured with `//tools/data_converter:measure_rig_origin` on the old conversions), recorded
-  in the sequence meta `rig_origin`. Extrinsics, the trajectory, `world -> world_global` and the `rig` cuboids are
+  `rig_origin.json`, -0.31 m, recorded in the sequence meta `rig_origin`. It was measured with
+  `//tools/data_converter:measure_rig_origin` on the old conversions of all 850 logs: road median -0.310 m (IQR
+  0.059 m), per-city medians -0.297 m (WDC) to -0.328 m (PAO). With the constant the road lies at median |z| 0.029 m
+  in the stored rig, 75 % of the logs within +-0.05 m, and 2 logs above +0.15 m, which WARN `rig_road_height`
+  (`5f2b8881-3447-3905-99f8-def9d72aae42` +0.155 m, `380e5bf0-1c68-36a4-ac64-09a03b60bebf` +0.158 m; listed in
+  `rig_origin.json`). Extrinsics, the trajectory, `world -> world_global` and the `rig` cuboids are
   re-expressed in the moved frame (a translation: extrinsic and cuboid z grow by the offset); every sensor and
   cuboid pose in `world_global` is unchanged. `--rig-origin source` keeps the egovehicle frame.
 - **Ego poses**: `city_SE3_egovehicle` (dense, 2-10 ms apart). Where sensor data runs past the poses (the last
@@ -115,8 +119,11 @@ bazel run //tools/data_converter/argoverse2 -- \
   downstream (a V4 feature); the pose graph places the cuboids using the active ego
   trajectory. The full 3-DOF box orientation is preserved (the AV2 quaternion is
   converted to the BBox3 `xyz`-Euler convention, not reduced to yaw). `track_uuid`
-  is used as track ID. Barriers, bollards, signs, stop signs and traffic cones are listed in the sequence meta
-  `static_classes`.
+  is used as track ID. The boxes are stored in time order (a stable sort by timestamp): readers and the
+  validator's `cuboid_track_time` check take the storage order as a track's order. All 850 annotation files are
+  already in time order, with no track holding two boxes at one timestamp (raw-data scan, 2026-11-06); such a pair
+  would raise, since no order can separate it. Barriers, bollards, signs, stop signs and traffic cones are listed in
+  the sequence meta `static_classes`.
 
 ## Coordinate frames
 

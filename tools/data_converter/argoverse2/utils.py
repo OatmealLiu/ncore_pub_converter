@@ -44,6 +44,7 @@ import json
 import math
 import re
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional, Tuple
 
@@ -55,7 +56,10 @@ from upath import UPath
 
 from ncore.impl.common.transformations import se3_inverse
 from ncore.impl.data.types import (
+    BBox3,
+    CuboidTrackObservation,
     IdealPinholeCameraModelParameters,
+    LabelSource,
     RowOffsetStructuredSpinningLidarModelParameters,
     ShutterType,
 )
@@ -88,6 +92,9 @@ POSE_EXTRAPOLATION_BASELINE_US = 100_000
 POSE_EXTRAPOLATION_WARN_US = 150_000
 
 LIDAR_PER_POINT_TIME = "measured: sweep timestamp + offset_ns"
+
+# Argoverse 2 timestamps are nanoseconds; NCore V4 uses microseconds.
+NS_PER_US = 1000
 
 # All nine global-shutter cameras (7 ring + 2 stereo).
 CAMERA_NAMES: List[str] = [
@@ -313,6 +320,65 @@ def read_lidar_sweep(path: UPath) -> LidarSweep:
 def read_annotations(log_dir: UPath) -> Dict[str, np.ndarray]:
     """Read ``annotations.feather`` into a column -> numpy array mapping."""
     return _read_columns(log_dir / "annotations.feather")
+
+
+def annotation_observations(cols: Dict[str, np.ndarray]) -> Tuple[List[CuboidTrackObservation], Dict[str, int]]:
+    """Cuboid track observations of the ``annotations.feather`` columns (``read_annotations``) in time order, and the
+    row counts of the categories outside ``AV2_CATEGORY_MAP`` (skipped).
+
+    A box is native to the egovehicle frame at its sweep timestamp and is stored relative to ``rig`` at that
+    timestamp (no ego pose baked in). The full orientation quaternion (scalar-first) becomes the ``BBox3`` xyz-Euler
+    rotation, so roll and pitch (objects on slopes) are kept; ``length_m`` / ``width_m`` / ``height_m`` are the x / y
+    / z extents.
+
+    Readers and the validator (``cuboid_track_time``) take the storage order as a track's order, and nothing
+    guarantees that the feather's rows are in time order (all 850 annotated logs are, raw-data scan of 2026-11-06), so
+    the observations are stably sorted by timestamp (rows of one timestamp keep their file order). No order can
+    separate two boxes of one track at one timestamp: they raise (none in the 850 logs).
+    """
+    observations: List[CuboidTrackObservation] = []
+    unmapped: Dict[str, int] = {}
+    for i in range(len(cols["category"])):
+        category = str(cols["category"][i])
+        class_id = AV2_CATEGORY_MAP.get(category)
+        if class_id is None:
+            unmapped[category] = unmapped.get(category, 0) + 1
+            continue
+        timestamp_us = int(cols["timestamp_ns"][i]) // NS_PER_US
+        quat_wxyz = (cols["qw"][i], cols["qx"][i], cols["qy"][i], cols["qz"][i])
+        rx, ry, rz = R.from_quat(quat_wxyz, scalar_first=True).as_euler("xyz", degrees=False)
+        bbox3 = BBox3.from_array(
+            np.array(
+                [
+                    cols["tx_m"][i],
+                    cols["ty_m"][i],
+                    cols["tz_m"][i],
+                    cols["length_m"][i],
+                    cols["width_m"][i],
+                    cols["height_m"][i],
+                    rx,
+                    ry,
+                    rz,
+                ],
+                dtype=np.float32,
+            )
+        )
+        observations.append(
+            CuboidTrackObservation(
+                track_id=str(cols["track_uuid"][i]),
+                class_id=class_id,
+                timestamp_us=timestamp_us,
+                reference_frame_id="rig",
+                reference_frame_timestamp_us=timestamp_us,
+                bbox3=bbox3,
+                source=LabelSource.EXTERNAL,
+            )
+        )
+    observations.sort(key=lambda o: o.timestamp_us)  # stable: one timestamp's rows keep their file order
+    repeated = sorted(key for key, n in Counter((o.track_id, o.timestamp_us) for o in observations).items() if n > 1)
+    if repeated:
+        raise ValueError(f"{len(repeated)} (track, timestamp) pairs with several boxes, e.g. {repeated[:3]}")
+    return observations, unmapped
 
 
 def list_sensor_timestamps(log_dir: UPath, sensor_kind: str, sensor_name: Optional[str] = None) -> List[int]:

@@ -72,9 +72,23 @@
       "median_abs_z_m": 0.029,
       "within_0p05": 0.754,
       "logs_over_0p15_m": 2,
-      "logs_over_0p25_m": 0
+      "logs_over_0p25_m": 0,
+      "warn_logs": {
+        "5f2b8881-3447-3905-99f8-def9d72aae42": {
+          "split": "train",
+          "city": "MIA",
+          "road_z_source_m": -0.155,
+          "road_z_with_constant_m": 0.155
+        },
+        "380e5bf0-1c68-36a4-ac64-09a03b60bebf": {
+          "split": "train",
+          "city": "PIT",
+          "road_z_source_m": -0.152,
+          "road_z_with_constant_m": 0.158
+        }
+      }
     },
-    "decision": "Accepted -0.31 m (round-1 review D1, 2026-11-05) after the city check: every city with >= 5 logs lies within 0.02 m of the constant (largest PAO -0.0183 m, n 19). Gate amended to: no FAIL, median |z| <= 0.05 m, WARN logs listed (no single constant reaches >= 95 % within +-0.05 m; -0.31 gives 75 %)."
+    "decision": "Accepted -0.31 m (round-1 review D1, 2026-11-05) after the city check: every city with >= 5 logs lies within 0.02 m of the constant (largest PAO -0.0183 m, n 19). Gate amended to: no FAIL, median |z| <= 0.05 m, WARN logs listed (no single constant reaches >= 95 % within +-0.05 m; -0.31 gives 75 %). The 2 logs expected to WARN rig_road_height (road above +0.15 m in the stored rig) are listed in with_constant.warn_logs."
   },
   "vehicle": null
 }

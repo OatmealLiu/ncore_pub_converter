@@ -27,7 +27,6 @@ import click
 import numpy as np
 import tqdm
 
-from scipy.spatial.transform import Rotation as R
 from upath import UPath
 
 from ncore.impl.common.transformations import (
@@ -35,12 +34,7 @@ from ncore.impl.common.transformations import (
     MotionCompensator,
     se3_inverse,
 )
-from ncore.impl.data.types import (
-    BBox3,
-    CuboidTrackObservation,
-    LabelSource,
-    RowOffsetStructuredSpinningLidarModelParameters,
-)
+from ncore.impl.data.types import RowOffsetStructuredSpinningLidarModelParameters
 from ncore.impl.data.v4.components import (
     CameraSensorComponent,
     CuboidsComponent,
@@ -55,15 +49,16 @@ from ncore.impl.data.v4.components import (
 from ncore.impl.data.v4.types import ComponentGroupAssignments
 from ncore.impl.data_converter.base import FileBasedDataConverter
 from tools.data_converter.argoverse2.utils import (
-    AV2_CATEGORY_MAP,
     CAMERA_NAMES,
     LIDAR_NAMES,
     LIDAR_PER_POINT_TIME,
+    NS_PER_US,
     POSE_EXTRAPOLATION_BASELINE_US,
     POSE_EXTRAPOLATION_WARN_US,
     STATIC_CLASSES,
     VLP32C_N_BEAMS,
     Vlp32cGeometry,
+    annotation_observations,
     assign_lidar_units,
     build_vlp32c_model,
     derive_vlp32c_geometry,
@@ -91,10 +86,6 @@ from tools.data_converter.converter_utils import (
     load_rig_origin,
     sequence_meta_extras,
 )
-
-
-# Argoverse 2 timestamps are nanoseconds; NCore V4 uses microseconds.
-NS_PER_US = 1000
 
 
 RIG_ORIGIN_JSON = UPath(__file__).parent / "rig_origin.json"
@@ -703,60 +694,18 @@ class Argoverse2Converter4(FileBasedDataConverter):
         a single object pose at the sweep reference time, so referencing it to
         ``rig`` at that timestamp is exactly correct -- the pose graph evaluates the
         rig pose at the cuboid timestamp when transforming.
+
+        The observations are stored in time order (``annotation_observations``): nothing guarantees that the
+        feather's rows are, and storage order is the track order the validator's ``cuboid_track_time`` checks.
         """
         annotations_path = log_dir / "annotations.feather"
         if not annotations_path.exists():
             self.logger.info("No annotations.feather found (test split)")
             return
 
-        cols = read_annotations(log_dir)
-        n = len(cols["category"])
-
-        cuboid_observations: List[CuboidTrackObservation] = []
-        for i in tqdm.tqdm(range(n), total=n, desc="Process cuboids"):
-            category = str(cols["category"][i])
-            if category not in AV2_CATEGORY_MAP:
-                continue
-
-            timestamp_us = _ns_to_us(int(cols["timestamp_ns"][i]))
-
-            # Convert the full AV2 orientation quaternion (scalar-first wxyz) to the
-            # BBox3 "xyz" intrinsic-Euler convention. Keep the full 3-DOF rotation --
-            # AV2 cuboids can carry roll/pitch (e.g. objects on slopes/banked roads),
-            # so extracting yaw only would silently drop that.
-            quat_wxyz = (cols["qw"][i], cols["qx"][i], cols["qy"][i], cols["qz"][i])
-            rx, ry, rz = R.from_quat(quat_wxyz, scalar_first=True).as_euler("xyz", degrees=False)
-
-            # AV2 cuboids are in the egovehicle (rig) frame at the sweep reference
-            # time. length_m -> x extent, width_m -> y extent, height_m -> z extent.
-            bbox3 = BBox3.from_array(
-                np.array(
-                    [
-                        cols["tx_m"][i],
-                        cols["ty_m"][i],
-                        cols["tz_m"][i],
-                        cols["length_m"][i],
-                        cols["width_m"][i],
-                        cols["height_m"][i],
-                        rx,
-                        ry,
-                        rz,
-                    ],
-                    dtype=np.float32,
-                )
-            )
-
-            cuboid_observations.append(
-                CuboidTrackObservation(
-                    track_id=str(cols["track_uuid"][i]),
-                    class_id=AV2_CATEGORY_MAP[category],
-                    timestamp_us=timestamp_us,
-                    reference_frame_id="rig",
-                    reference_frame_timestamp_us=timestamp_us,
-                    bbox3=bbox3,
-                    source=LabelSource.EXTERNAL,
-                )
-            )
+        cuboid_observations, unmapped = annotation_observations(read_annotations(log_dir))
+        if unmapped:
+            self.logger.warning(f"Skipped cuboids with unmapped categories: {unmapped}")
 
         if cuboid_observations:
             store_writer.register_component_writer(

@@ -196,17 +196,18 @@ class TestArgoverse2Converter(unittest.TestCase):
     def test_first_real_pose_near_identity(self):
         """The anchored ego pose is stored as relative identity in the trajectory.
 
-        The first pose's city_SE3_egovehicle is the world_global anchor, so its
-        relative rig -> world pose must be (near) identity. Boundary extrapolation
-        may prepend an extra pose, so we locate the identity pose rather than
-        assuming a fixed index.
+        The first pose's city_SE3_egovehicle is the world_global anchor, so its relative rig -> world pose is the
+        identity: index 0, or 1 when the trajectory was extrapolated before its first pose (one pose prepended).
         """
         poses_readers = self.reader.open_component_readers(PosesComponent.Reader)
         poses_reader = list(poses_readers.values())[0]
 
-        poses, _ = poses_reader.get_dynamic_pose("rig", "world")
-        deviations = np.linalg.norm(poses - np.eye(4, dtype=np.float32), axis=(1, 2))
-        np.testing.assert_array_almost_equal(poses[int(np.argmin(deviations))], np.eye(4, dtype=np.float32), decimal=3)
+        poses, timestamps = poses_reader.get_dynamic_pose("rig", "world")
+        head_us = self.sequence_meta["argoverse2_pose_extrapolation_us"][0]
+        anchor = 1 if head_us > 0 else 0
+        first_pose_us = int(read_city_se3_ego(self.log_dir)[0][0]) // 1000
+        self.assertEqual(int(timestamps[anchor]), first_pose_us)
+        np.testing.assert_allclose(poses[anchor], np.eye(4), atol=1e-6)
 
     # --- Cameras --------------------------------------------------------------
 
@@ -233,12 +234,20 @@ class TestArgoverse2Converter(unittest.TestCase):
             for key, value in distortion.items():
                 self.assertIsInstance(value, float, f"{cam_id} {key} should be a float")
 
+    def _stored_and_skipped_cameras(self):
+        """(cameras stored, cameras skipped for lacking extrinsics: the stereo pair of 38 logs)"""
+        stored = set(self.reader.open_component_readers(CameraSensorComponent.Reader))
+        skipped = set(self.sequence_meta["argoverse2_cameras_without_extrinsics"])
+        self.assertEqual(stored, set(CAMERA_NAMES) - skipped)
+        return sorted(stored), sorted(skipped)
+
     def test_camera_intrinsics_ideal_pinhole_global_shutter(self):
         intrinsics_readers = self.reader.open_component_readers(IntrinsicsComponent.Reader)
         self.assertEqual(len(intrinsics_readers), 1)
         intrinsics_reader = list(intrinsics_readers.values())[0]
 
-        for cam_id in CAMERA_NAMES:
+        stored, _ = self._stored_and_skipped_cameras()
+        for cam_id in stored:
             params = intrinsics_reader.get_camera_model_parameters(cam_id)
             # AV2 imagery is shipped undistorted, so an ideal (distortion-free)
             # pinhole is the exact model.
@@ -252,8 +261,11 @@ class TestArgoverse2Converter(unittest.TestCase):
         poses_reader = list(poses_readers.values())[0]
 
         static_poses = dict(poses_reader.get_static_poses())
-        for cam_id in CAMERA_NAMES:
+        stored, skipped = self._stored_and_skipped_cameras()
+        for cam_id in stored:
             self.assertIn((cam_id, "rig"), static_poses)
+        for cam_id in skipped:  # no extrinsic in the log: nothing to store
+            self.assertNotIn((cam_id, "rig"), static_poses)
 
     # --- Lidar ----------------------------------------------------------------
 

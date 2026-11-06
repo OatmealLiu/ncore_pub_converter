@@ -96,14 +96,19 @@ baked in, so the egovehicle motion stays out of the stored coordinates and
 remains swappable downstream (a V4 feature); the pose graph places the cuboids
 using the active ego trajectory. The full 3-DOF box orientation is preserved (the
 AV2 quaternion is converted to the ``BBox3`` ``xyz``-Euler convention, not reduced
-to yaw). The ``track_uuid`` is used as the track ID.
+to yaw). The ``track_uuid`` is used as the track ID. The boxes are stored in time order (a stable sort by
+timestamp), the order the validator's ``cuboid_track_time`` check reads; the 850 annotation files are already in
+time order, and a track with two boxes at one timestamp raises.
 
 Coordinate Frames
 ^^^^^^^^^^^^^^^^^
 
 The rig is the Argoverse 2 egovehicle frame (rear-axle centre at axle height) moved straight down onto the road
-by the dataset constant of ``tools/data_converter/argoverse2/rig_origin.json``, recorded in the sequence meta
-``rig_origin``. The first ego pose's ``city_SE3_egovehicle`` is stored as the static
+by the dataset constant of ``tools/data_converter/argoverse2/rig_origin.json`` (-0.31 m), recorded in the sequence
+meta ``rig_origin``. The constant is the road median over the old conversions of all 850 logs (-0.310 m, IQR
+0.059 m; per-city medians -0.297 to -0.328 m). With it the road lies at median \|z\| 0.029 m in the stored rig,
+75 % of the logs within +-0.05 m; two logs lie above +0.15 m and WARN ``rig_road_height`` (``5f2b8881-...`` and
+``380e5bf0-...``, listed in ``rig_origin.json``). The first ego pose's ``city_SE3_egovehicle`` is stored as the static
 ``world -> world_global`` pose, so ``world_global`` is the Argoverse 2 city
 frame (``argoverse2_city``). All absolute city coordinates remain recoverable for later alignment
 with the Argoverse 2 HD map (which the converter does not export).
@@ -130,10 +135,26 @@ Convert a single log:
         --split val \
         --log-id 02678d04-cc9f-3148-9f95-1ba66347dff9
 
+Options
+^^^^^^^
+
+=================================  ================  =====================================================
+Option                             Default           Description
+=================================  ================  =====================================================
+``--split``                        ``val``           Split directory under ``--root-dir`` (train, val, test)
+``--log-id``                       all logs          Convert only this log
+``--store-type``                   ``itar``          Output store format (``itar`` or ``directory``)
+``--profile``                      separate-sensors  Component group assignment profile
+``--lidar-model-source``           ``empirical``     VLP-32C structured model per unit, or ``none`` (raw rays)
+``--rig-origin``                   ``dataset``       Rig on the road (``rig_origin.json``) or ``source`` (egovehicle)
+``--rig-origin-offset-m X Y Z``    none              Explicit rig origin offset in the egovehicle frame
+=================================  ================  =====================================================
+
 Testing
 -------
 
 .. code-block:: bash
 
-    AV2_DIR=/path/to/argoverse2/sensor AV2_SPLIT=val \
-        bazel test //tools/data_converter/argoverse2:pytest_converter_3_11
+    bazel test //tools/data_converter/argoverse2:pytest_utils_3_11
+    bazel test //tools/data_converter/argoverse2:pytest_converter_3_11 \
+        --test_env=AV2_DIR=/path/to/argoverse2/sensor --test_env=AV2_SPLIT=val [--test_env=AV2_LOG=<log id>]

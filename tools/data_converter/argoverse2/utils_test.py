@@ -44,11 +44,13 @@ from tools.data_converter.argoverse2.utils import (
     VLP32C_N_BEAMS,
     VLP32C_SCAN_DURATION_US,
     GroundHeightRaster,
+    annotation_observations,
     build_vlp32c_model,
     derive_vlp32c_geometry,
     float16_step_m,
     map_rig_height,
     parse_city_code,
+    read_annotations,
     read_ground_height_raster,
     read_intrinsics,
     reconstruct_model_elements,
@@ -286,6 +288,80 @@ class TestReadIntrinsics(unittest.TestCase):
         self.assertEqual(intrinsics["ring_rear_left"].original_distortion_k1k2k3, (-0.26, 0.10, -0.017))
 
 
+class TestAnnotationObservations(unittest.TestCase):
+    """R2-M1: cuboids are stored in time order whatever the row order of ``annotations.feather``"""
+
+    # (track, timestamp ms, category, x) in file order: out of time order per track, and three tracks sharing 100 ms
+    ROWS = [
+        ("a", 300, "REGULAR_VEHICLE", 3.0),
+        ("b", 200, "PEDESTRIAN", 20.0),
+        ("a", 100, "REGULAR_VEHICLE", 1.0),
+        ("c", 100, "BOLLARD", 30.0),
+        ("a", 200, "REGULAR_VEHICLE", 2.0),
+        ("x", 150, "NOT_AN_AV2_CATEGORY", 0.0),
+        ("b", 100, "PEDESTRIAN", 10.0),
+    ]
+    YAW_A_300 = np.radians(30.0)
+
+    def _observations(self, rows):
+        n = len(rows)
+        yaw = np.array([self.YAW_A_300 if (t, ms) == ("a", 300) else 0.0 for t, ms, _, _ in rows])
+        table = pa.table(
+            {
+                "timestamp_ns": np.array([ms * 1_000_000 + 7 for _, ms, _, _ in rows], dtype=np.int64),
+                "track_uuid": [t for t, _, _, _ in rows],
+                "category": [c for _, _, c, _ in rows],
+                "length_m": np.full(n, 4.5),
+                "width_m": np.full(n, 1.9),
+                "height_m": np.full(n, 1.6),
+                "qw": np.cos(yaw / 2),
+                "qx": np.zeros(n),
+                "qy": np.zeros(n),
+                "qz": np.sin(yaw / 2),
+                "tx_m": np.array([x for _, _, _, x in rows]),
+                "ty_m": np.full(n, -1.0),
+                "tz_m": np.full(n, 0.8),
+                "num_interior_pts": np.full(n, 10, dtype=np.int64),
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            feather.write_feather(table, str(Path(tmp) / "annotations.feather"))
+            return annotation_observations(read_annotations(UPath(tmp)))
+
+    def test_time_order(self) -> None:
+        observations, unmapped = self._observations(self.ROWS)
+        # stable sort by time: the three 100 ms rows keep their file order (a, c, b)
+        self.assertEqual(
+            [(o.track_id, o.timestamp_us) for o in observations],
+            [("a", 100_000), ("c", 100_000), ("b", 100_000), ("b", 200_000), ("a", 200_000), ("a", 300_000)],
+        )
+        stamps = {}
+        for o in observations:  # storage order: every track's stamps strictly increase (cuboid_track_time)
+            stamps.setdefault(o.track_id, []).append(o.timestamp_us)
+        for track, ts in stamps.items():
+            self.assertTrue(all(b > a for a, b in zip(ts, ts[1:])), f"{track}: {ts}")
+        # the file order stepped back for both moving tracks
+        file_ms = {t: [ms for tt, ms, _, _ in self.ROWS if tt == t] for t in ("a", "b")}
+        self.assertEqual(file_ms, {"a": [300, 100, 200], "b": [200, 100]})
+        self.assertEqual(unmapped, {"NOT_AN_AV2_CATEGORY": 1})
+        # every box keeps its own row's values
+        by_key = {(o.track_id, o.timestamp_us): o for o in observations}
+        for track, ms, category, x in self.ROWS:
+            if category not in AV2_CATEGORY_MAP:
+                continue
+            o = by_key[(track, ms * 1000)]
+            self.assertEqual(o.class_id, AV2_CATEGORY_MAP[category])
+            self.assertEqual((o.reference_frame_id, o.reference_frame_timestamp_us), ("rig", ms * 1000))
+            np.testing.assert_allclose(o.bbox3.to_array()[:6], [x, -1.0, 0.8, 4.5, 1.9, 1.6], atol=1e-6)
+        self.assertAlmostEqual(float(by_key[("a", 300_000)].bbox3.to_array()[8]), self.YAW_A_300, places=5)
+        self.assertAlmostEqual(float(by_key[("a", 200_000)].bbox3.to_array()[8]), 0.0, places=6)
+
+    def test_repeated_track_timestamp_raises(self) -> None:
+        # a sort cannot order two boxes of one track at one timestamp
+        with self.assertRaisesRegex(ValueError, "pairs with several boxes"):
+            self._observations(self.ROWS + [("b", 200, "PEDESTRIAN", 21.0)])
+
+
 class TestAv2Map(unittest.TestCase):
     def _map_dir(self, tmp: str, heights: np.ndarray, sim2: dict, extra: bool = False) -> UPath:
         d = UPath(tmp) / "map"
@@ -307,6 +383,13 @@ class TestAv2Map(unittest.TestCase):
             # (0, 0) -> row 0 col 0; (1.48, 0.8) -> col 1 row 0; (2.8, 1.2) -> col 2 row 1; (3.2, 2.0) -> NaN cell
             np.testing.assert_array_equal(raster.height_at(xy)[:3], [0.0, 1.0, 6.0])
             self.assertTrue(np.isnan(raster.height_at(xy)[3:]).all())
+        # a 90 deg Sim(2) rotation tells R from R.T (av2 maps city points with xy @ R.T): (x, y) -> (-y + 5, x)
+        sim2_rot = {"R": [0.0, -1.0, 1.0, 0.0], "t": [5.0, 0.0], "s": 1.0}
+        with tempfile.TemporaryDirectory() as tmp:
+            raster = read_ground_height_raster(self._map_dir(tmp, heights, sim2_rot))
+            assert raster is not None
+            # (0.2, 3.7) -> col 1 row 0; (2.6, 2.1) -> col 2 row 2 (with R.T both would fall outside the raster)
+            np.testing.assert_array_equal(raster.height_at(np.array([[0.2, 3.7], [2.6, 2.1]])), [1.0, 10.0])
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(read_ground_height_raster(self._map_dir(tmp, heights, sim2, extra=True)))
         with tempfile.TemporaryDirectory() as tmp:
