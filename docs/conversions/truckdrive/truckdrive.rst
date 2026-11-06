@@ -26,8 +26,11 @@ cameras common to the 11- and 15-camera batches, the 7 Aeva units and the 3 Oust
 the radars are not written. A scene is converted only if each of the 21 sensors has at least 95 % of the frames
 expected at its period in the clip (Ouster: full sweeps at 100 ms; batches 2-18 record only 3 ms Ouster packets)
 and if the truck's own cab and trailer (``ego_cab``, ``ego_trailer``) are each labelled at 95 % of the label
-instants, since downstream exports remove the truck's LiDAR self-returns with these boxes. ``scene_41_3`` is
-excluded for its labels (vehicle boxes 6.5-7 m below the road), so 101 scenes are converted. Each scene is written to
+instants, since downstream exports remove the truck's LiDAR self-returns with these boxes. Of the 103 scenes,
+``scene_35_22`` fails the coverage rule (its ``sideward_right`` Ouster covers 0.224 of the clip) and ``scene_41_3``
+is excluded for its labels (vehicle boxes 6.5-7 m below the road, ``bad_labels``), so 101 scenes are converted.
+Scenes are also skipped by name when a measured rule fails them: tracks labelled below the road (``bad_labels``)
+and the per-clip Ouster time-base check (``ouster_time``). Each scene is written to
 a staging folder, checked and then moved into place. Every attempted scene gets a done marker
 (``_done/<scene>.json``); skipped scenes are listed with their reason and the coverage of each sensor or the ego
 shares in ``skipped_scenes.tsv``. Without ``--sensor-set`` every sensor found is written.
@@ -83,9 +86,10 @@ time offsets is not documented and could not be determined reliably from the dat
 is stored as a snapshot at the file timestamp (world geometry exact; the returns on traffic-sign plates do
 not move with their time offset, which confirms the compensation); an opt-in mode decompensates with an
 assumed time shift. Raw per-point Aeva fields (reflectivity, velocity, time offset) are kept as frame generic
-data. Ouster sweeps are raw, with per-point time = file timestamp + ``rel_time``; a check against the Aeva
-snapshots on vertical structures finds no unit a sweep off (with all clips of a batch the best shift is 0 or
-+10 ms), so no shift is applied.
+data. Ouster sweeps are raw, with per-point time = file timestamp + ``rel_time``. A per-clip check against the Aeva
+snapshots on vertical structures facing along track (fail closed; an injected one-sweep shift is detected) finds no
+unit a sweep off: every unit and batch has its best shift at 0 or +10 ms, so no shift is applied. Clips that fail
+the per-clip check are skipped, not shifted.
 Packet-mode batches are skipped.
 
 Radar Sensors

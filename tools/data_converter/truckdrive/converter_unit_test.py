@@ -16,10 +16,12 @@
 """Data-free tests of the TruckDrive converter on tiny synthetic scenes (the 21-sensor set, coverage, skips, rig origin,
 ego tracks and the ego-label rule, masks, template dims, inventory and summary)."""
 
+import dataclasses
 import hashlib
 import json
 import tempfile
 import unittest
+import zipfile
 
 from pathlib import Path
 from typing import Any, Dict, List, Optional, cast
@@ -27,6 +29,7 @@ from unittest import mock
 
 import numpy as np
 
+from click.testing import CliRunner
 from upath import UPath
 
 from ncore.impl.data.v4.compat import SequenceLoaderV4
@@ -39,10 +42,23 @@ from ncore.impl.data.v4.components import (
     RadarSensorComponent,
     SequenceComponentGroupsReader,
 )
+from tools.data_converter.cli import cli
 from tools.data_converter.truckdrive import converter as td_converter
+from tools.data_converter.truckdrive import utils as td_utils
 from tools.data_converter.truckdrive.converter import TruckDriveConverter4, TruckDriveConverter4Config
+from tools.data_converter.truckdrive.inventory import inventory_scene, summarize_root
 from tools.data_converter.truckdrive.synthetic_scene import VELODYNE_TO_BASE_LINK, make_scene, tf_tree
-from tools.data_converter.truckdrive.utils import AEVA7, CAMS11, CAMS15_EXTRA, OUSTER3, SENSOR_SETS, TFTree, ns_to_us
+from tools.data_converter.truckdrive.utils import (
+    AEVA7,
+    CAMS11,
+    CAMS15_EXTRA,
+    OUSTER3,
+    OUSTER_N_COLUMNS,
+    SENSOR_SETS,
+    TFTree,
+    ns_to_us,
+    parse_member_stem,
+)
 from tools.data_converter.validate_sequence import PASS, _judge_road_height, measure_road_height
 
 
@@ -146,6 +162,8 @@ class TestSkipPath(_Base):
         self.assert_skipped("scene_10_901", "sensor_coverage")
         self.assertEqual(self.marker("scene_10_902")["produced"], ["scene_10_902"])
         self.assertTrue(Path(self.meta("scene_10_902")).exists())
+        summary = summarize_root(UPath(self.out))
+        self.assertEqual((summary["converted"], summary["skipped"]), (1, 1))
 
     def test_aeva_unit_without_valid_returns_is_discarded_at_post_check(self):
         make_scene(self.root, close_points_unit=5)
@@ -198,9 +216,10 @@ class TestSensorSet(_Base):
         return [e["child_frame_id"].replace("radar_conti542_", "radar_") for e in tf_tree(CAMS11).values()]
 
     def test_ouster_written_with_file_time_plus_rel_time_and_no_radar(self):
-        """T-U16: the Ousters hold raw sweeps with per-point time = file timestamp + rel_time; no radar; with
+        """T-U16: the Ousters hold raw sweeps with per-point time = the file timestamp of the zip listing + rel_time
+        (rel_time starts 7 ms after the file time here, so the frame start is not the file time); no radar; with
         --sensor-set all the radars are written too"""
-        make_scene(self.root)
+        make_scene(self.root, ouster_rel_offset_ns=7_000_000)
         self.convert(["scene_10_900"])
         names = [p.name for p in (self.out / "scene_10_900").iterdir()]
         self.assertFalse([n for n in names if "radar" in n])
@@ -210,11 +229,24 @@ class TestSensorSet(_Base):
         self.assertEqual(meta["per_point_time"], "measured: file timestamp + rel_time")
         self.assertEqual(meta["time_shift_us"], 0)
         self.assertGreaterEqual(_json(meta["coverage"])["value"], 0.95)
+        # the expected first sweep from the raw listing: the first file whose whole sweep lies inside the interval
+        interval = SequenceLoaderV4(reader).sequence_timestamp_interval_us
+        raw = zipfile.ZipFile(self.root / "scene_10_900" / "lidar.zip")
+        listing = sorted(
+            (parse_member_stem(m)[1], m) for m in raw.namelist() if m.startswith("ouster/forward_center/points/")
+        )
+        expected = None
+        for file_ns, member in listing:
+            rel = np.frombuffer(raw.read(member), np.float32).reshape(-1, OUSTER_N_COLUMNS)[:, 4].astype(np.int64)
+            times = ns_to_us(file_ns + rel).astype(np.int64)
+            if int(times.min()) in interval and int(times.max()) in interval:
+                expected = (file_ns, times)
+                break
+        assert expected is not None
         start, end = (int(v) for v in lidar.frames_timestamps_us[0])
         ts = np.asarray(lidar.get_frame_ray_bundle_data(end, "timestamp_us"), dtype=np.int64)
-        file_ns = int(ts.min() - ns_to_us([0])[0]) * 1000  # the sweep's file timestamp (rel_time starts at 0)
-        expected = ns_to_us(file_ns + np.linspace(0, 1e8, 200).astype(np.int64)).astype(np.int64)
-        np.testing.assert_array_equal(np.sort(ts), np.sort(expected[: len(ts)]))
+        np.testing.assert_array_equal(np.sort(ts), np.sort(expected[1]))
+        self.assertEqual(start, int(ns_to_us(expected[0] + 7_000_000)))  # file timestamp + the first rel_time
         self.assertEqual((start, end), (int(ts.min()), int(ts.max())))
         all_out = Path(self._tmp.name) / "all"
         self.convert(["scene_10_900"], out=all_out, sensor_set="all")
@@ -222,6 +254,43 @@ class TestSensorSet(_Base):
         lidars = reader.open_component_readers(LidarSensorComponent.Reader)
         self.assertEqual(sum(i.startswith("lidar_ouster_") for i in lidars), 3)
         self.assertEqual(len(reader.open_component_readers(RadarSensorComponent.Reader)), 8)
+
+    def test_sensor_set_mismatch_at_post_check(self):
+        """A written sensor the selection does not list (the post-check's bug guard): sensor_set_mismatch, no clip"""
+        make_scene(self.root)
+        real = td_converter.scene_sensors
+
+        def drop_one(*args: Any, **kwargs: Any) -> Any:
+            sensors = real(*args, **kwargs)
+            sel = sensors.selection
+            listed = tuple(s for s in sel.sensors if s != "lidar_aeva_sideward_left_wide")
+            return dataclasses.replace(sensors, selection=dataclasses.replace(sel, sensors=listed))
+
+        with mock.patch.object(td_converter, "scene_sensors", side_effect=drop_one):
+            self.convert(["scene_10_900"])
+        marker = self.assert_skipped("scene_10_900", "sensor_set_mismatch")
+        self.assertEqual(marker["skipped"]["stage"], "post_check")
+        self.assertIn("lidar_aeva_sideward_left_wide", marker["skipped"]["details"]["written"])
+        self.assertNotIn("lidar_aeva_sideward_left_wide", marker["skipped"]["details"]["expected"])
+        self.assertIn("sensor_set_mismatch", (self.out / "skipped_scenes.tsv").read_text())
+
+    def test_sensor_set_all_honours_the_selection_flags(self):
+        """--sensor-set all writes only the sensors that --camera-id / --lidar-id / --no-radars leave"""
+        make_scene(self.root)
+        lidars = ("lidar_aeva_forward_center_wide", "lidar_ouster_sideward_left")
+        self.convert(
+            ["scene_10_900"], sensor_set="all", camera_ids=("camera_forward_center_medium",), lidar_ids=lidars,
+            no_radars=True,
+        )  # fmt: skip
+        reader = SequenceComponentGroupsReader([UPath(self.meta("scene_10_900"))])
+        cameras = set(reader.open_component_readers(CameraSensorComponent.Reader))
+        self.assertEqual(cameras, {"camera_forward_center_medium"})
+        self.assertEqual(set(reader.open_component_readers(LidarSensorComponent.Reader)), set(lidars))
+        self.assertEqual(reader.open_component_readers(RadarSensorComponent.Reader), {})
+        dropped = set(_json(SequenceLoaderV4(reader).generic_meta_data)["truckdrive_dropped_sensors"])
+        for sensor_id in ("camera_forward_left_narrow", "lidar_ouster_forward_center", "radar_forward_left_high"):
+            self.assertIn(sensor_id, dropped)
+        self.assertEqual(self.marker("scene_10_900")["sensor_set"], "all")
 
 
 class TestCoverage(_Base):
@@ -298,6 +367,15 @@ class TestRigOrigin(_Base):
         np.testing.assert_allclose(T[0], np.eye(4), atol=1e-6)
         status, message = _judge_road_height(measure_road_height(new), 0.15, 0.25)
         self.assertEqual(status, PASS, message)
+        # the re-origin changes poses only: the rays of every LiDAR are identical
+        for lidar_id in AEVA7 + OUSTER3:
+            a, b = new.get_lidar_sensor(lidar_id), old.get_lidar_sensor(lidar_id)
+            np.testing.assert_array_equal(a.frames_timestamps_us, b.frames_timestamps_us)
+            for i in (0, a.frames_count - 1):
+                np.testing.assert_array_equal(a.get_frame_ray_bundle_direction(i), b.get_frame_ray_bundle_direction(i))
+                np.testing.assert_array_equal(
+                    a.get_frame_ray_bundle_return_distance_m(i, 0), b.get_frame_ray_bundle_return_distance_m(i, 0)
+                )
 
     def test_axle_height_by_batch_and_missing_base_link(self):
         self.write_rig_origin(0.48, {"10": 0.52})
@@ -365,17 +443,29 @@ class TestEgo(_Base):
         self.convert(["scene_35_930"], out=plain, sensor_set="all")
         self.assertEqual(self.marker("scene_35_930", plain)["produced"], ["scene_35_930"])
 
-    def test_excluded_scene_is_skipped(self):
-        """scene_41_3 (vehicle boxes below the road) is skipped with bad_labels by the converter and the inventory"""
-        from tools.data_converter.truckdrive.inventory import inventory_scene
+    def test_ego_labels_checked_again_at_the_post_check(self):
+        """The post-check reads the written ego_tracks: with the pre-check passed (patched here), a 0.5 trailer share
+        is still caught (stage post_check), and nothing stays in place"""
+        make_scene(self.root, "scene_35_940", ego_shares={"ego_trailer": 0.5})
+        with mock.patch.object(td_converter, "ego_label_shares", return_value={"ego_cab": 1.0, "ego_trailer": 1.0}):
+            self.convert(["scene_35_940"])
+        marker = self.assert_skipped("scene_35_940", "ego_labels_incomplete")
+        self.assertEqual(marker["skipped"]["stage"], "post_check")
+        self.assertEqual(marker["skipped"]["details"], {"ego_cab_share": 1.0, "ego_trailer_share": 0.5})
 
+    def test_excluded_scene_is_skipped(self):
+        """scene_41_3 (vehicle boxes below the road) is skipped with bad_labels by the converter and the inventory;
+        the inventory still measures its label sanity"""
         make_scene(self.root, "scene_41_3")
         self.convert(["scene_41_3"])
         marker = self.assert_skipped("scene_41_3", "bad_labels")
         self.assertIn("below the road", marker["skipped"]["details"])
         self.assertIn("bad_labels", (self.out / "skipped_scenes.tsv").read_text())
-        row = inventory_scene((str(self.root), "scene_41_3", {"sensor_set": "cams11_aeva7_ouster3"}))["row"]
+        result = inventory_scene((str(self.root), "scene_41_3", {"sensor_set": "cams11_aeva7_ouster3"}))
+        row = result["row"]
         self.assertEqual((row["status"], row["reason"]), ("skipped", "bad_labels"))
+        self.assertEqual(row["sunken_tracks"], 0)  # the synthetic boxes sit on the road
+        self.assertGreater(result["sanity"]["near_tracks"], 0)
         # no effect with --sensor-set all
         plain = Path(self._tmp.name) / "all"
         self.convert(["scene_41_3"], out=plain, sensor_set="all")
@@ -436,6 +526,26 @@ class TestLabels(_Base):
         classes = {o.track_id: o.class_id for o in loader.get_cuboid_track_observations()}
         self.assertEqual(classes["Vehicle:3"], "vehicle")
 
+    def test_fine_taxonomy(self):
+        """--class-taxonomy fine: the snake_cased class-id; ego tracks and the template rule are unchanged"""
+        table = Path(self._tmp.name) / "template_dims.tsv"
+        table.write_text("class_id\tl\tw\th\tnote\nVehicle\t5.0\t2.8\t3.8\ttest\n")
+        make_scene(self.root)
+        self.convert(["scene_10_900"], class_taxonomy="fine", template_dims_table=str(table))
+        loader = SequenceLoaderV4(SequenceComponentGroupsReader([UPath(self.meta("scene_10_900"))]), "default")
+        classes = {o.track_id: o.class_id for o in loader.get_cuboid_track_observations()}
+        self.assertEqual(
+            classes,
+            {"GeneralTrafficSign:1": "general_traffic_sign", "Vehicle-Passenger:2": "vehicle_passenger",
+             "Vehicle:3": "unknown_vehicle", "ego_cab": "ego_cab", "ego_trailer": "ego_trailer"},
+        )  # fmt: skip
+        coarse = Path(self._tmp.name) / "coarse"
+        self.convert(["scene_10_900"], out=coarse)
+        loader = SequenceLoaderV4(SequenceComponentGroupsReader([UPath(self.meta("scene_10_900", coarse))]), "default")
+        coarse_classes = {o.track_id: o.class_id for o in loader.get_cuboid_track_observations()}
+        self.assertEqual(coarse_classes["GeneralTrafficSign:1"], "traffic_sign")
+        self.assertEqual(coarse_classes["Vehicle-Passenger:2"], "passenger_car")
+
 
 class TestSummary(_Base):
     def test_summary_and_expected_diff(self):
@@ -454,10 +564,71 @@ class TestSummary(_Base):
         self.assertEqual(len(diff), 2)
         self.assertIn("scene_10_910\tTrue\tFalse\tsensor_coverage\t0.0000", diff[1])
 
+    def test_summary_counts_clips_without_their_sensor_set(self):
+        """sensors_not_ok counts a clip whose sensors differ from its marker's sensor set; the command exits 1"""
+        make_scene(self.root, "scene_10_912")
+        make_scene(self.root, "scene_10_913", cameras=CAMS11[1:])
+        self.convert(["scene_10_912", "scene_10_913"])
+        marker_path = self.out / "_done" / "scene_10_912.json"
+        marker = json.loads(marker_path.read_text())
+        marker["sensor_set"] = "cams11_aeva7"  # 18 sensors; the clip holds 21
+        marker_path.write_text(json.dumps(marker))
+        summary = summarize_root(UPath(self.out), ["scene_10_912", "scene_10_913"])
+        self.assertEqual((summary["converted"], summary["skipped"], summary["sensors_not_ok"]), (1, 1, 1))
+        rows = (self.out / "converted_scenes.tsv").read_text().splitlines()
+        self.assertEqual(dict(zip(rows[0].split("\t"), rows[1].split("\t")))["sensors_ok"], "False")
+        result = CliRunner().invoke(cli, ["--output-dir", str(self.out), "truckdrive-summary"])
+        self.assertEqual(result.exit_code, 1, result.output)
+
+
+class TestStaleClips(_Base):
+    def test_existing_clip_of_an_excluded_scene_is_removed(self):
+        """A clip converted before its scene was excluded is not kept as already converted"""
+        make_scene(self.root, "scene_41_3")
+        with mock.patch.dict(td_utils.EXCLUDED_SCENES, {}, clear=True):
+            self.convert(["scene_41_3"])
+        self.assertTrue(Path(self.meta("scene_41_3")).exists())
+        self.convert(["scene_41_3"])
+        marker = self.assert_skipped("scene_41_3", "bad_labels")
+        self.assertTrue(marker["skipped"]["removed_clip"])
+
+    def test_existing_clip_failing_the_ego_rule_is_removed(self):
+        """A clip written without the ego rule (--sensor-set all) does not pass as already converted with a v2 set"""
+        make_scene(self.root, "scene_35_941", ego_shares={"ego_trailer": 0.5})
+        self.convert(["scene_35_941"], sensor_set="all")
+        self.assertTrue(Path(self.meta("scene_35_941")).exists())
+        self.convert(["scene_35_941"])
+        marker = self.assert_skipped("scene_35_941", "ego_labels_incomplete")
+        self.assertTrue(marker["skipped"]["removed_clip"])
+
+    def test_overwrite_with_a_skip_removes_the_old_clip(self):
+        make_scene(self.root)
+        self.convert(["scene_10_900"])
+        make_scene(self.root, cameras=CAMS11[1:])  # the raw scene now lacks a camera
+        self.convert(["scene_10_900"], overwrite=True)
+        marker = self.assert_skipped("scene_10_900", "sensor_coverage")
+        self.assertTrue(marker["skipped"]["removed_clip"])
+
+    def test_ouster_time_scenes_are_skipped_by_converter_and_inventory(self):
+        """OUSTER_TIME_SCENES (the per-clip Ouster check FAILs them): reason ouster_time, never shifted"""
+        make_scene(self.root, "scene_28_995")
+        with mock.patch.dict(td_utils.OUSTER_TIME_SCENES, {"scene_28_995": "test evidence"}):
+            self.convert(["scene_28_995"])
+            row = inventory_scene(
+                (str(self.root), "scene_28_995", {"sensor_set": "cams11_aeva7_ouster3", "label_sanity": False})
+            )["row"]
+        marker = self.assert_skipped("scene_28_995", "ouster_time")
+        self.assertEqual(marker["skipped"]["details"], "test evidence")
+        self.assertEqual((row["status"], row["reason"]), ("skipped", "ouster_time"))
+        plain = Path(self._tmp.name) / "all"
+        with mock.patch.dict(td_utils.OUSTER_TIME_SCENES, {"scene_28_995": "test evidence"}):
+            self.convert(["scene_28_995"], out=plain, sensor_set="all")
+        self.assertEqual(self.marker("scene_28_995", plain)["produced"], ["scene_28_995"])
+
 
 class TestInventory(_Base):
     def test_inventory_selects_and_lists(self):
-        from tools.data_converter.truckdrive.inventory import inventory_scene, write_inventory
+        from tools.data_converter.truckdrive.inventory import write_inventory
 
         make_scene(self.root, "scene_10_920")
         make_scene(self.root, "scene_35_921", cameras=CAMS11, radar=False)

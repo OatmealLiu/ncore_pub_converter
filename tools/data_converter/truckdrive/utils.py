@@ -503,7 +503,7 @@ class SceneArchive:
         self._zips.clear()
 
 
-# --- Sensor set (one identical 18-sensor rig) ---------------------------------------------------
+# --- Sensor sets (2.0: the 21 sensors common to batches 21-44) -------------------------------------
 
 # The 11 cameras of every target scene, in TD-R2 order (Leopard names, without the "camera_" prefix)
 CAMS11: Tuple[str, ...] = (
@@ -519,7 +519,7 @@ CAMS11: Tuple[str, ...] = (
     "sideward_right_back_wide",
     "sideward_right_front_wide",
 )
-# The 4 cameras of the 15-camera batches that are never written in the 18-sensor set
+# The 4 cameras of the 15-camera batches that the v2 sensor sets never write
 CAMS15_EXTRA: Tuple[str, ...] = (
     "forward_left_medium",
     "forward_right_medium",
@@ -555,15 +555,36 @@ OUSTER_PACKET_MAX_PERIOD_US = 20_000  # files closer than this are 3 ms packets,
 # scenes (2026-11-05; 3 runs: 3 / 5 / all clips >= 10 m/s per batch) the best shift is 0 or +10 ms in every
 # unit-batch cell, except sideward_left batch 38 in the 5-clip run (+30 ms, contrast 0.845), which is 0 ms with all
 # 15 clips; no cell is near one sweep (-100 ms). The contrast criterion misses (0.80-0.85) in 1-2 cells per run.
-# Accepted as is by the user on 2026-11-05 (round-1 review M3 c).
+# Accepted as is by the user on 2026-11-05 (round-1 review M3 c). Clips that fail the per-clip check are skipped
+# (OUSTER_TIME_SCENES), never shifted (user decision D1, 2026-11-06).
 OUSTER_TIME_SHIFT_US: Dict[str, Any] = {}
+# Named waivers of the per-clip Ouster time-base check (round-2 review R2-M3). A unit that is not measured FAILs its
+# batch cell and its clip unless waived here: (unit, batch) -> reason, and (clip, unit) -> reason. None named.
+OUSTER_BATCH_WAIVERS: Dict[Tuple[str, int], str] = {}
+OUSTER_CLIP_WAIVERS: Dict[Tuple[str, str], str] = {}
 # Ego labels the depth / occupancy export removes self-returns with (round-1 review M4)
 MIN_EGO_LABEL_SHARE = 0.95
-# Scenes the v2 sensor sets skip for their labels (reason bad_labels; user decision 2026-11-05): scene -> evidence
+# Scenes the v2 sensor sets skip for their labels (reason bad_labels; user decision 2026-11-05 for scene_41_3, then
+# the label-sanity rule of the round-2 review R2-M4: a track within 50 m whose box floor lies more than 1.5 m below the
+# road and holds no LiDAR point, measured by truckdrive-inventory): scene -> evidence
 EXCLUDED_SCENES: Dict[str, str] = {
     "scene_41_3": "8 vehicle tracks labelled 6.5-7 m below the road with no LiDAR points (cuboid_floor_vs_road -6.5 m); "
     "the old clip has the same boxes",
 }
+# Scenes the v2 sensor sets skip because the per-clip Ouster time-base check (truckdrive-timing-check --mode ouster)
+# FAILs them (reason ouster_time; not shifted, decision D1): scene -> evidence
+OUSTER_TIME_SCENES: Dict[str, str] = {}
+
+
+def scene_exclusion(scene: str) -> Optional[Tuple[str, str]]:
+    """``(reason, evidence)`` of a scene the v2 sensor sets skip by name (``bad_labels``, ``ouster_time``), else None"""
+    if scene in EXCLUDED_SCENES:
+        return "bad_labels", EXCLUDED_SCENES[scene]
+    if scene in OUSTER_TIME_SCENES:
+        return "ouster_time", OUSTER_TIME_SCENES[scene]
+    return None
+
+
 DEFAULT_MIN_SENSOR_COVERAGE = 0.95
 KNOWN_CAMERA_PERIODS_US = (66_667, 100_000, 200_000)  # sanity only (warning)
 AEVA_MIN_RANGE_M = 1.0  # returns closer than this (self returns of the truck) are dropped
@@ -887,6 +908,16 @@ def mask_image(mask: np.ndarray) -> "Image.Image":
 # --- Labels -------------------------------------------------------------------------------------
 
 EGO_CLASSES = frozenset(EGO_CLASS_NAMES.values())  # track id == class id
+# Fixed box around the recording truck's own cab and trailer in the velodyne frame (min / max corners [m]), from the
+# labelled ego tracks of the 101 selected scenes (inventory 2026-11-05, per-scene median boxes: ego_cab x -4.59..7.24,
+# y -1.63..1.92, z -3.11..0.84; ego_trailer x -19.63..0.02, y -1.82..2.05, z -3.29..1.07), padded by 0.5 m in x, to
+# |y| <= 2.8 m (about 3 deg of trailer swing at its rear end; the median |trailer yaw| is 0.3 deg) and by 0.3 / 0.5 m
+# in z. Returns inside it are the truck itself; the Ouster time-base check ignores them (the old clips hold no ego
+# tracks, and self-returns move with the rig, which pulls the best time shift toward positive values).
+EGO_RIG_BOX_VELODYNE: Tuple[Tuple[float, float, float], Tuple[float, float, float]] = (
+    (-20.2, -2.8, -3.6),
+    (7.8, 2.8, 1.6),
+)
 UNKNOWN_VEHICLE_CLASS = "unknown_vehicle"
 TEMPLATE_DIMS_TOL_M = 0.005
 
@@ -980,6 +1011,7 @@ SKIP_REASONS = (
     "short_labelled_run",
     "ego_labels_incomplete",
     "bad_labels",
+    "ouster_time",
 )
 
 
@@ -1003,6 +1035,7 @@ class SceneSkipped(Exception):
         self.threshold = threshold
         self.details = details
         self.stage = stage
+        self.removed_clip = False  # an existing (stale) clip of the scene was removed
 
     def missing(self, prefix: str) -> List[str]:
         out = []
@@ -1022,6 +1055,7 @@ class SceneSkipped(Exception):
             "missing_lidars": self.missing("lidar_"),
             "coverage": {k: c.to_meta() for k, c in self.coverage.items()},
             "details": self.details,
+            **({"removed_clip": True} if self.removed_clip else {}),
         }
 
 

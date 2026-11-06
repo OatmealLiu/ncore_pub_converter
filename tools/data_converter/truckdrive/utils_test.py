@@ -274,12 +274,14 @@ class TestSensorSet(unittest.TestCase):
             frames, accounting = camera_frames_in_interval(cams[0].astype(np.int64), interval)
             self.assertEqual((expected, len(frames)), cam_exp, (label_us, camera_us))
             self.assertEqual(expected_frames(interval, nominal_period_us([t_aeva])), aeva_exp[0])
-        # cameras firing with the Aeva (+29.4 ms) keep their count; a 200 ms gap lowers only that camera
+        # cameras firing with the Aeva (+29.4 ms, +-0.2 ms jitter per frame) keep all 50 frames; a 200 ms gap lowers
+        # only that camera
         interval, cams, _ = scene(200_000, 200_000, 100_000, 50, phase_us=29_400)
-        kept = len(camera_frames_in_interval(cams[0].astype(np.int64), interval)[0])
-        self.assertIn(kept, (49, 50))
+        jittered = cams[0] + rng.uniform(-200, 200, len(cams[0]))
+        kept = len(camera_frames_in_interval(jittered.astype(np.int64), interval)[0])
+        self.assertEqual(kept, 50)
         gap = cams[1][np.abs(cams[1] - cams[1][30]) > 1]
-        self.assertEqual(len(camera_frames_in_interval(gap.astype(np.int64), interval)[0]), kept - 1)
+        self.assertEqual(len(camera_frames_in_interval(gap.astype(np.int64), interval)[0]), 49)
 
     def test_base_link_anchor_and_chassis_hash(self):
         tf = TFTree(tf_tree(CAMS11))

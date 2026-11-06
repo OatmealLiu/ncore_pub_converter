@@ -88,7 +88,6 @@ from tools.data_converter.truckdrive.utils import (
     DEFAULT_MIN_SENSOR_COVERAGE,
     DONE_DIR,
     EGO_CLASSES,
-    EXCLUDED_SCENES,
     KNOWN_CAMERA_PERIODS_US,
     LABEL_MAPPING,
     MASK_BLACK_MAX,
@@ -142,6 +141,7 @@ from tools.data_converter.truckdrive.utils import (
     parse_trajectory,
     read_points,
     rig_origin_for_scene,
+    scene_exclusion,
     select_sensors,
     trim_trajectory,
     write_done_marker,
@@ -727,19 +727,21 @@ class TruckDriveConverter4(FileBasedDataConverter):
 
     def convert_scene(self, sequence_id: str) -> str:
         """Convert one scene into ``.staging``, check it, move it into place: "converted" | "already_converted".
-        Raises ``SceneSkipped`` for a scene that is deliberately not converted."""
+        Raises ``SceneSkipped`` for a scene that is deliberately not converted.
+
+        Every check runs first, also for a scene that already has a clip: without ``--overwrite`` an existing clip
+        is kept only if it passes the post-check too. A clip of a scene that is skipped now (converted under older
+        rules, or about to be replaced with ``--overwrite``) is removed, so no clip stays beside a skip marker."""
         final = self.output_dir / sequence_id
-        if (final / f"{sequence_id}.json").exists() and not self.overwrite:
-            self.logger.info(f"{sequence_id}: already converted")
-            if not (self.output_dir / DONE_DIR / f"{sequence_id}.json").exists():  # e.g. a crash after the rename
-                write_done_marker(self.output_dir, sequence_id, [sequence_id], None, self.marker_extra())
-            return "already_converted"
+        existing = (final / f"{sequence_id}.json").exists()
         staging = self.output_dir / STAGING_DIR / sequence_id
         archive = SceneArchive(self.root_dir / sequence_id)
         try:
-            if self.sensor_set != "all" and sequence_id in EXCLUDED_SCENES:
-                raise SceneSkipped(sequence_id, "bad_labels", details=EXCLUDED_SCENES[sequence_id])
-            self.logger.info(f"Converting TruckDrive scene {sequence_id}")
+            excluded = scene_exclusion(sequence_id) if self.sensor_set != "all" else None
+            if excluded is not None:  # bad_labels / ouster_time: by name, with the evidence
+                raise SceneSkipped(sequence_id, excluded[0], details=excluded[1])
+            keep_existing = existing and not self.overwrite
+            self.logger.info(f"{'Checking' if keep_existing else 'Converting'} TruckDrive scene {sequence_id}")
             plan = plan_scene(
                 archive,
                 sequence_id,
@@ -763,17 +765,30 @@ class TruckDriveConverter4(FileBasedDataConverter):
                     threshold=self.min_sensor_coverage,
                 )
             self._check_ego_labels(sequence_id, ego_label_shares(plan), "pre_check")
+            if keep_existing:
+                selection = self._post_check(final / f"{sequence_id}.json", sensors)  # the current rules hold for it
+                self.logger.info(f"{sequence_id}: already converted")
+                if not (self.output_dir / DONE_DIR / f"{sequence_id}.json").exists():  # e.g. a crash after the rename
+                    write_done_marker(self.output_dir, sequence_id, [sequence_id], None, self.marker_extra(selection))
+                return "already_converted"
             rig_origin = self._rig_origin(sequence_id, plan)
             masks = self._invalid_masks(archive, plan, sensors) if self.invalid_masks else {}
             _remove_tree(staging)
             self._write_scene(staging, sequence_id, archive, plan, sensors, rig_origin, masks)
             selection = self._post_check(staging / f"{sequence_id}.json", sensors)
-            if final.exists():  # only reachable with --overwrite
+            if final.exists():  # --overwrite, or a folder without its meta JSON (a killed attempt)
                 _remove_tree(final)
             final.parent.mkdir(parents=True, exist_ok=True)
             staging.rename(final)
             write_done_marker(self.output_dir, sequence_id, [sequence_id], None, self.marker_extra(selection))
             return "converted"
+        except SceneSkipped as skip:
+            _remove_tree(staging)
+            if final.exists():  # a stale clip must not stay beside the skip marker
+                self.logger.warning(f"{sequence_id}: skipped ({skip.reason}); removing its existing clip")
+                _remove_tree(final)
+                skip.removed_clip = True
+            raise
         except BaseException:
             _remove_tree(staging)
             raise
@@ -1676,8 +1691,9 @@ def _bytes_io(data: bytes):
     type=click.Choice(["all", "cams11_aeva7", "cams11_aeva7_ouster3"]),
     default="all",
     show_default=True,
-    help="'all': every sensor found; 'cams11_aeva7': exactly the 11 cameras + 7 Aeva units, scenes where each "
-    "covers --min-sensor-coverage of the clip (others are skipped and recorded)",
+    help="'all': every sensor found; 'cams11_aeva7_ouster3' (2.0): exactly the 21 sensors, 11 cameras + 7 Aeva + "
+    "3 Ouster units, in scenes where each covers --min-sensor-coverage of the clip (others are skipped and recorded); "
+    "'cams11_aeva7': the same without the Ousters (18 sensors)",
 )
 @click.option(
     "--min-sensor-coverage",

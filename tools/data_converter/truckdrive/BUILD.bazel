@@ -63,6 +63,8 @@ py_library(
         "//ncore:pylib",
         "//tools/data_converter:pylib_cli",
         "//tools/data_converter:pylib_converter_utils",
+        # inventory label sanity: the validator's road plane
+        "//tools/data_converter:pylib_validate_sequence",
     ],
 )
 
@@ -117,10 +119,30 @@ pytest_test(
     ],
 )
 
+# Data-free tests of the Ouster time-base check (synthetic plates seen by moving Aeva / Ouster units; runs in CI)
+pytest_test(
+    name = "pytest_checks",
+    size = "large",
+    srcs = [
+        "checks_test.py",
+        "synthetic_scene.py",
+    ],
+    python_versions = ["3.11"],
+    deps = [
+        ":pylib",
+        ":pylib_utils",
+        "//ncore:pylib",
+        requirement("numpy"),
+        requirement("pillow"),
+        requirement("scipy"),
+        requirement("universal_pathlib"),
+    ],
+)
+
 # Data-free tests of the converter on tiny synthetic scenes (runs in CI)
 pytest_test(
     name = "pytest_converter_unit",
-    size = "large",  # ~20 conversions of synthetic scenes
+    size = "enormous",  # ~50 conversions of synthetic scenes (about 20 min; "large" times out at 15 min)
     srcs = [
         "converter_unit_test.py",
         "synthetic_scene.py",

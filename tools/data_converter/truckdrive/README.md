@@ -101,9 +101,12 @@ sequence meta data (`truckdrive_camera_coverage`), the ego shares in `ego_tracks
 Each scene is written to `<out>/.staging/<scene>`, checked (exactly the 21 sensors, coverage recomputed from
 the store, both ego shares) and only then moved to `<out>/<scene>`. Every attempted scene gets a done marker
 `<out>/_done/<scene>.json` listing what it produced, or, for a skipped scene, the reason (`sensor_coverage`,
-`ego_labels_incomplete`, `bad_labels`, `sensor_set_mismatch`, `no_base_link`, `pose_residual`, `short_labelled_run`) with the
-coverage of each sensor or the two ego shares; the run continues with the next scene and ends with
-`<out>/skipped_scenes.tsv` and a summary by reason and failing sensor.
+`ego_labels_incomplete`, `bad_labels`, `ouster_time`, `sensor_set_mismatch`, `no_base_link`, `pose_residual`,
+`short_labelled_run`) with the coverage of each sensor or the two ego shares; the run continues with the next scene
+and ends with `<out>/skipped_scenes.tsv` and a summary by reason and failing sensor. A scene that already has a clip
+goes through the same checks: without `--overwrite` the clip is kept only if it also passes the post-check, and a
+clip of a scene that is skipped now (converted under older rules, or about to be replaced with `--overwrite`) is
+removed (`removed_clip` in the marker), so no clip stays beside a skip marker.
 
 `ego_labelled_scenes.txt` lists the 103 candidates: of the 219 old clips of batches 21-44 with all 11 cameras and 7
 Aeva units, 69 have no trailer labels, 6 have trailer labels at only 0.5-5.5 % of their instants and 41 (batch 23)
@@ -114,19 +117,34 @@ no ego labels at all (scenes per batch: 28: 9, 35: 16, 36: 4, 37: 1, 38: 19, 40:
 `ego_labels_incomplete`. On the 103 it selects 101: `scene_35_22` fails coverage (`lidar_ouster_sideward_right`
 covers 0.224 of the clip) and `scene_41_3` is excluded for its labels (`bad_labels`, `EXCLUDED_SCENES` in `utils.py`:
 8 vehicle tracks are labelled 6.5-7 m below the road with no LiDAR points, as in the old clip; user decision
-2026-11-05). `--sensor-set all` converts excluded scenes.
+2026-11-05). `--sensor-set all` converts excluded scenes. Scenes are also skipped by name when the per-clip Ouster
+time-base check FAILs them (`ouster_time`, `OUSTER_TIME_SCENES`; empty until the user decides on the 2026-11-06
+results, below).
+
+The label-sanity rule of the inventory (a track within 50 m labelled more than 1.5 m below the road with no Aeva
+return) catches `scene_41_3` (6 such tracks), but on 2026-11-06 it also flagged 18 of the 101 selected scenes (1-4
+tracks each), so it is reported, not applied (no scene was added to `EXCLUDED_SCENES`). Most flagged tracks are not
+mislabels: in batches 41-44 the truck often drives on an elevated road, and vehicles on the road 6-9 m below hold
+hundreds to thousands of Aeva returns; of the 40 flagged tracks (with `scene_41_3`), 11 sit on the ground the Aeva
+sees around them (a lower road, or terrain below the road plane, which is extrapolated from 4-15 m), 11 have no
+returns around them, and 18 lie 4-9 m below the surface around them (for example under the deck the truck drives on).
 
 Selection tools (see the module docstrings):
 
 - `truckdrive-inventory` reads the raw zips only and writes, per candidate, the coverage of every sensor (the
   Ouster sweeps counted exactly as the converter writes them), the ego shares, the selection
   (`selected_scenes.txt`, `skipped_scenes.tsv`), the `base_link` anchors for the axle-height survey
-  (`base_link_anchors.json`) and ego-label and template-box statistics;
+  (`base_link_anchors.json`), ego-label and template-box statistics, and the label sanity (`label_sanity.tsv`,
+  round-2 review R2-M4): per scene the tracks within 50 m of the rig whose box floor lies more than 1.5 m below the
+  road under it (road plane of the Aeva snapshot of each label instant, `validate_sequence.estimate_road_plane`) and
+  that hold no Aeva return (`sunken_tracks`, `sunken_track_ids`). Scenes with such a track belong in
+  `EXCLUDED_SCENES` (`bad_labels`); the summary lists any that are not there yet (`label_sanity.not_excluded`);
 - `truckdrive-summary` merges the done markers and clips of a conversion root (`converted_scenes.tsv`,
   `skipped_scenes.tsv`; with `--expected-list`, the difference to the inventory) and counts the clips whose
   sensor list differs from their sensor set (`sensors_not_ok`, exit 1 if any); the ORD jobs run it at the end;
 - `truckdrive-timing-check` measures the Aeva snapshot timing and the box time of converted clips from
-  traffic-sign plates (old or new root); `--mode ouster` checks the Ouster per-point time base (below).
+  traffic-sign plates (old or new root); `--mode ouster` checks the Ouster per-point time base per clip, fail closed
+  (below; `--inject-shift-ms UNIT=MS` is its positive control).
 
 ## Sensor Assumptions
 
@@ -203,7 +221,9 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   the along-track position of the returns on traffic-sign plates does not move with their `time_offset`
   (batch medians |slope| <= 0.47 m/s at 10-33 m/s, plate thickness 0.25-0.49 m), so the snapshot is right;
   `--aeva-time-mode deskew` decompensates with `t = ts + time_offset + shift` instead. The lidar meta data
-  records `per_point_time: unknown` (or `assumed`). Intensity is `log1p(reflectivity) / log1p(1e4)`
+  records `per_point_time: "snapshot: cloud ego-motion compensated by the source to the file timestamp"` (with
+  `--aeva-time-mode deskew`: `"assumed: t = ts + time_offset + aeva_time_shift_ms"`). Intensity is
+  `log1p(reflectivity) / log1p(1e4)`
   (reflectivity is positive and heavy-tailed, median about 10-20); the raw `reflectivity`, signed
   `intensity`, `velocity`, world velocity `(vx, vy, vz)` and `time_offset` are kept per point as frame
   generic data (`aeva_*`). No structured model (`model_element=None`).
@@ -211,15 +231,34 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   `file_ts + rel_time_ns`; only the front ~190 deg of each rotation is released. Returns closer than 1 m
   (truck self-hits) are dropped. Intensity is `reflectivity / 255`; `ring` and the raw intensity are kept
   as generic data. Batches 2-18 store 3 ms packets instead of sweeps; those files are skipped (with the v2
-  sensor sets such scenes fail the coverage rule). The time base was checked with
-  `truckdrive-timing-check --mode ouster` on the old clips of the 103 scenes (2026-11-05): Ouster returns on vertical
-  surfaces facing along track, shifted by delta = -200 ... +100 ms, against the Aeva snapshot clouds. Over three runs
-  (3 / 5 / all clips at >= 10 m/s per batch) the best delta is 0 or +10 ms in every unit-batch cell, except
-  `sideward_left` batch 38 in the 5-clip run (+30 ms), which is 0 ms with all 15 clips; no cell is near one sweep
-  (-100 ms), so no `OUSTER_TIME_SHIFT_US` is applied. The residual contrast against delta +- 50 ms is <= 0.8 in all
-  but 1-2 unit-batch cells per run (0.80-0.85, e.g. `forward_center` batch 38: 0.803 in the all-clip run), and
-  `sideward_left` has no measured cell in one batch per run (35 in the 3-clip run, 41 in the all-clip run). The
-  time base was accepted as is by the user on 2026-11-05.
+  sensor sets such scenes fail the coverage rule). The time base is checked per clip and fail closed with
+  `truckdrive-timing-check --mode ouster` (round-2 review R2-M3) on the old clips (`velodyne` rig, no ego tracks):
+  at up to 40 instants per clip (Aeva frames at >= 5 m/s; `--ouster-frames 0`: all of them) each unit's returns on
+  vertical surfaces facing along track, selected by the unit's own sweep geometry (so the selection is the same at
+  every shift) outside the truck (`EGO_RIG_BOX_VELODYNE`, from the labelled ego tracks) and outside padded vehicle
+  boxes, are shifted by delta = -200 ... +200 ms and scored against the vertical planes of the Aeva snapshot of the
+  instant. A clip-unit needs 3 usable instants (>= 30 returns meeting a vertical plane); it FAILs if r(-100 ms) <
+  r(0) or if its best delta (-150 ... +150 ms) lies outside +-20 ms with a contrast <= 0.8; a unit x batch cell
+  passes with its best delta within +-10 ms, a contrast <= 0.8 and r(0) < r(-100 ms). A unit that is not measured
+  FAILs its clip and its cell unless `OUSTER_CLIP_WAIVERS` / `OUSTER_BATCH_WAIVERS` name it (none are named).
+  Clips that FAIL are skipped (`ouster_time`), never shifted. Positive control (`--inject-shift-ms`): with -100 or
+  +100 ms added to `sideward_left` in batches 28, 38 and 41, all six cells report the injected shift (+100 / +100 /
+  +110 and -100 / -100 / -90 ms) and FAIL, and all 22 measured clips FAIL in both runs. Without injection
+  (2026-11-06, the 101 clips with every Aeva frame at >= 5 m/s as an instant) all 27 unit x batch cells PASS (best
+  0 ms; +10 ms for `sideward_left` in batches 41 and 44); 70 clips PASS, 3 FAIL and 28 are not measured in at least
+  one unit, the same 3 FAILs as with 40 instants per clip (64 / 3 / 34). The FAILs are all `sideward_left`:
+  `scene_28_9` (20-79 returns per instant, flat curves with minima at -120 ... -150 ms; r(-100 ms) 0.375 < r(0)
+  0.418) and `scene_44_23` / `scene_44_48` (-30 / -40 ms; every usable instant has the trailer swung 30-45 deg,
+  beyond the fixed rig box, and ten times the usual returns: self-returns). Not measured: `sideward_left` in all 28
+  (few vertical surfaces face along track on the left of the road), all units in 5 clips of batch 44 that never
+  reach 5 m/s. Fail closed, that is 31 clips, more than the 5 the action list lets the converter skip without the
+  user, so `OUSTER_TIME_SCENES` stays empty until the user decides.
+  The earlier `scene_28_1` evidence for -100 ms (3 of 3 samples) came from a median residual of mostly road returns
+  against planes of any orientation, which is flat for the side units; at the same three instants the check finds
+  0 ms wherever it measures `sideward_left`. The round-1 batch-level runs (2026-11-05: the 3 / 5 / all fastest clips
+  per batch, runs 1-2 with unweighted clip curves, `sideward_left` without a cell in batch 35 in run 1 and in batch
+  41 in runs 2-3) found 0 or +10 ms in every measured cell except `sideward_left` batch 38 in run 2 (+30 ms,
+  contrast 0.845).
 - **Radar** (Continental ARS540): one joint 20 Hz cloud in the `radar_conti542_forward_left_high` frame,
   split by `sensor_id` 1-8 into the eight calibrated radars (the split reproduces the native per-sensor
   range / azimuth / elevation exactly). Ids 9 and 10 have no extrinsic and are dropped. All detections of
@@ -259,13 +298,17 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
 ```bash
 bazel test //tools/data_converter/truckdrive:pytest_utils_3_11
 bazel test //tools/data_converter/truckdrive:pytest_converter_unit_3_11
+bazel test //tools/data_converter/truckdrive:pytest_checks_3_11
 bazel test //tools/data_converter/truckdrive:pytest_converter_3_11 \
-    --test_env=TRUCKDRIVE_DIR=/path/to/TruckDrive/TruckDrive --test_env=TRUCKDRIVE_SCENE=scene_35_34
+    --test_env=TRUCKDRIVE_DIR=/path/to/TruckDrive/TruckDrive --test_env=TRUCKDRIVE_SCENE=scene_28_1
 ```
 
 `pytest_converter_unit` builds small synthetic scenes (TF tree, trajectory, zips) and covers the sensor set,
-the coverage rule and skip markers, staging, the rig origin from the TF tree, ego tracks, masks, the label
-runs and the inventory / summary tools; it needs no data.
+the coverage rule and skip markers (including `sensor_set_mismatch` and the post-check of the ego labels), staging,
+existing (stale) clips, the rig origin from the TF tree, ego tracks, masks, the class taxonomies, the label runs and
+the inventory / summary tools; it needs no data. `pytest_checks` tests the Ouster time-base check on a converted
+synthetic scene whose plates the Aeva and Ouster units see consistently with the motion (the time base is found at
+0 ms, an injected +-100 ms shift is reported and FAILs, a slow clip is not measured and FAILs closed).
 
 The integration test converts the whole scene (`--no-trim-to-labels`) and checks that the rig trajectory
 reproduces `gt_trajectory` @ TF, that the stored

@@ -15,7 +15,8 @@
 
 """TruckDrive selection tools: ``truckdrive-inventory`` (raw zips only: which candidate scenes the converter will
 convert, with every sensor's coverage, the ``base_link`` anchors for the axle-height survey, ego-label and
-template-box statistics) and ``truckdrive-summary`` (merges the done markers and clips of a conversion root).
+template-box statistics, and the label sanity of round-2 review R2-M4: tracks labelled below the road) and
+``truckdrive-summary`` (merges the done markers and clips of a conversion root).
 
     bazel run //tools/data_converter/truckdrive -- --root-dir RAW --output-dir INV truckdrive-inventory \\
         --sequence-list $PWD/tools/data_converter/truckdrive/ego_labelled_scenes.txt --workers 16
@@ -26,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 
 from collections import Counter, defaultdict
 from multiprocessing import Pool
@@ -36,6 +38,7 @@ import numpy as np
 
 from upath import UPath
 
+from ncore.impl.common.transformations import is_within_3d_bboxes
 from ncore.impl.data.v4.components import (
     CameraSensorComponent,
     LidarSensorComponent,
@@ -44,8 +47,21 @@ from ncore.impl.data.v4.components import (
 )
 from tools.data_converter.cli import cli
 from tools.data_converter.converter_utils import read_sequence_list
-from tools.data_converter.truckdrive.converter import MIN_LABELLED_SECONDS, ego_label_shares, plan_scene, scene_sensors
+from tools.data_converter.truckdrive.checks import RigPoses
+from tools.data_converter.truckdrive.converter import (
+    MIN_LABELLED_SECONDS,
+    ScenePlan,
+    ego_label_shares,
+    plan_scene,
+    scene_sensors,
+)
 from tools.data_converter.truckdrive.utils import (
+    AEVA_COL,
+    AEVA_DIR,
+    AEVA_MIN_RANGE_M,
+    AEVA_N_COLUMNS,
+    AEVA_REFERENCE_FRAME,
+    AEVA_SENSOR_FRAMES,
     DEFAULT_MIN_SENSOR_COVERAGE,
     EGO_CLASSES,
     EXCLUDED_SCENES,
@@ -61,8 +77,11 @@ from tools.data_converter.truckdrive.utils import (
     chassis_hash,
     coverage_text,
     read_done_markers,
+    read_points,
+    scene_exclusion,
     write_skipped_tsv,
 )
+from tools.data_converter.validate_sequence import estimate_road_plane
 
 
 INVENTORY_COLUMNS = (
@@ -91,10 +110,19 @@ INVENTORY_COLUMNS = (
     "ego_cab_dups",
     "cameras_inside_cab_box",
     "n_template_boxes",
+    "near_tracks",
+    "low_floor_tracks",
+    "sunken_tracks",
+    "sunken_track_ids",
 )
 TEMPLATE_MIN_TRACKS = 20
 TEMPLATE_MIN_SCENES = 5
 TEMPLATE_MIN_SHARE = 0.10
+# Label sanity (round-2 review R2-M4): a track within SUNKEN_RANGE_M of the rig whose box floor lies more than
+# SUNKEN_DEPTH_M below the road under it and that holds no LiDAR return is mislabelled (scene_41_3: 8 vehicle tracks
+# 6.5-7 m below the road, no returns). Scenes with such a track belong in EXCLUDED_SCENES (reason bad_labels).
+SUNKEN_RANGE_M = 50.0
+SUNKEN_DEPTH_M = 1.5
 
 
 def _fmt(value: Any) -> str:
@@ -105,19 +133,92 @@ def _fmt(value: Any) -> str:
     return str(value)
 
 
+def _track_id(obj: Dict[str, Any]) -> str:
+    """The converter's track id of a raw box: ``<class-id>:<Tracking_ID>``, else the ``id`` field"""
+    if obj.get("Tracking_ID") is not None:
+        return f"{obj.get('class-id')}:{obj['Tracking_ID']}"
+    return str(obj.get("id"))
+
+
+def label_sanity(plan: ScenePlan, archive: SceneArchive) -> Dict[str, Any]:
+    """Tracks labelled below the road (R2-M4), from the raw zips. At every label instant of the interval: the road
+    plane of the Aeva snapshot of the box's sync key (``validate_sequence.estimate_road_plane`` in the velodyne frame)
+    and the Aeva returns inside each non-ego box within SUNKEN_RANGE_M (xy) of the rig (the returns moved from the Aeva
+    time to the box time with the trajectory). Per track over those instants: the median floor (box centre z - h / 2)
+    minus the road under the box, and the returns. ``sunken``: the tracks more than SUNKEN_DEPTH_M below the road with
+    no return; ``low_floor``: more than SUNKEN_DEPTH_M below, with or without returns."""
+    tf = plan.tf
+    T_rig_aeva = tf.transform(AEVA_REFERENCE_FRAME, RIG_FRAME)
+    sensor_z = [float(tf.transform(f, RIG_FRAME)[2, 3]) for f in AEVA_SENSOR_FRAMES.values() if f in tf]
+    member_of = {int(k): member for _, k, member in archive.members("lidar", f"{AEVA_DIR}/", ".bin")}
+    sync_of = {int(ts): int(k) for k, ts in plan.aeva_ts_by_sync_key.items()}
+    poses = RigPoses(plan.T_world_rig_scene, plan.pose_timestamps_us)
+    tracks: Dict[str, Dict[str, Any]] = {}
+    frames = planes = 0
+    for ts_box, boxes in plan.box_frames:
+        if ts_box not in plan.interval:
+            continue
+        near = [
+            b for b in boxes if b[1] not in EGO_CLASSES and math.hypot(float(b[2][0]), float(b[2][1])) <= SUNKEN_RANGE_M
+        ]
+        ts_aeva = int(ts_box) + int(plan.box_time_lag_us)
+        member = member_of.get(sync_of.get(ts_aeva, -1))
+        if not near or member is None:
+            continue
+        cloud = read_points(archive.read("lidar", member), AEVA_N_COLUMNS, np.float64)
+        keep = cloud[:, AEVA_COL["sensor_id"]].astype(np.int64) > 0
+        pts = cloud[keep, :3] @ T_rig_aeva[:3, :3].T + T_rig_aeva[:3, 3]  # velodyne frame at the Aeva time
+        pts = pts[np.linalg.norm(cloud[keep, :3], axis=1) > AEVA_MIN_RANGE_M]
+        plane = estimate_road_plane(pts, min(sensor_z), np.random.default_rng(0)) if sensor_z else None
+        frames += 1
+        planes += int(plane is not None)
+        R, p = poses.at(np.array([ts_aeva, ts_box]))
+        T_a, T_b = np.eye(4), np.eye(4)
+        T_a[:3, :3], T_a[:3, 3], T_b[:3, :3], T_b[:3, 3] = R[0], p[0], R[1], p[1]
+        T_ba = np.linalg.inv(T_b) @ T_a  # velodyne at the Aeva time -> velodyne at the box time
+        inside = is_within_3d_bboxes(
+            pts @ T_ba[:3, :3].T + T_ba[:3, 3], np.stack([np.asarray(b[2], np.float64) for b in near])
+        ).sum(axis=0)
+        for (obj, cls, bbox), count in zip(near, inside.tolist()):
+            t = tracks.setdefault(_track_id(obj), {"class": cls, "instants": 0, "points": 0, "floors": []})
+            t["instants"] += 1
+            t["points"] += int(count)
+            if plane is not None:
+                x, y = float(bbox[0]), float(bbox[1])
+                road = plane.z_at_origin_m
+                if plane.pitch_deg is not None and plane.roll_deg is not None:
+                    road += math.tan(math.radians(plane.pitch_deg)) * x + math.tan(math.radians(plane.roll_deg)) * y
+                t["floors"].append(float(bbox[2]) - float(bbox[5]) / 2 - road)
+    low: Dict[str, Dict[str, Any]] = {}
+    for tid, t in tracks.items():
+        if t["floors"] and float(np.median(t["floors"])) < -SUNKEN_DEPTH_M:
+            low[tid] = {
+                "class": t["class"],
+                "instants": t["instants"],
+                "points": t["points"],
+                "floor_median_m": round(float(np.median(t["floors"])), 3),
+                "floor_min_m": round(float(np.min(t["floors"])), 3),
+            }
+    return {
+        "frames": frames,
+        "road_planes": planes,
+        "near_tracks": len(tracks),
+        "low_floor": sorted(low),
+        "sunken": sorted(tid for tid, t in low.items() if t["points"] == 0),
+        "low_floor_tracks": low,
+    }
+
+
 def inventory_scene(job: Tuple[str, str, Dict[str, Any]]) -> Dict[str, Any]:
-    """One inventory row (plus anchor, ego and template statistics) of a raw scene"""
+    """One inventory row (plus anchor, ego, template and label-sanity statistics) of a raw scene. A scene the v2
+    sensor sets skip by name (``scene_exclusion``) is still planned for its label sanity, then skipped."""
     root_dir, scene, opts = job
     logger = logging.getLogger(__name__)
     batch = int(scene.split("_")[1])
     sensors_set = SENSOR_SETS[opts["sensor_set"]] or ()
     row: Dict[str, Any] = {"scene": scene, "batch": batch, "status": "skipped"}
-    out: Dict[str, Any] = {"row": row, "anchor": None, "ego": None, "template": []}
-    if opts["sensor_set"] != "all" and scene in EXCLUDED_SCENES:
-        skip = SceneSkipped(scene, "bad_labels", details=EXCLUDED_SCENES[scene])
-        row.update(reason=skip.reason, details=skip.details)
-        out["skip"] = skip.to_meta()
-        return out
+    out: Dict[str, Any] = {"row": row, "anchor": None, "ego": None, "template": [], "sanity": None}
+    excluded = scene_exclusion(scene) if opts["sensor_set"] != "all" else None
     archive = SceneArchive(UPath(root_dir) / scene)
     try:
         try:
@@ -125,12 +226,28 @@ def inventory_scene(job: Tuple[str, str, Dict[str, Any]]) -> Dict[str, Any]:
                 archive,
                 scene,
                 keep_ego=True,
-                max_pose_residual_m=opts["max_pose_residual_m"],
-                trim_to_labels=opts["trim_to_labels"],
-                min_labelled_seconds=opts["min_labelled_seconds"],
+                max_pose_residual_m=opts.get("max_pose_residual_m", POSE_MAX_RESIDUAL_M),
+                trim_to_labels=opts.get("trim_to_labels", True),
+                min_labelled_seconds=opts.get("min_labelled_seconds", MIN_LABELLED_SECONDS),
                 logger=logger,
             )
-        except SceneSkipped as skip:
+        except SceneSkipped:
+            if excluded is not None:
+                skip = SceneSkipped(scene, excluded[0], details=excluded[1])
+            row.update(reason=skip.reason, details=skip.details)
+            out["skip"] = skip.to_meta()
+            return out
+        if opts.get("label_sanity", True):
+            sanity = label_sanity(plan, archive)
+            out["sanity"] = sanity
+            row.update(
+                near_tracks=sanity["near_tracks"],
+                low_floor_tracks=len(sanity["low_floor"]),
+                sunken_tracks=len(sanity["sunken"]),
+                sunken_track_ids=",".join(sanity["sunken"]),
+            )
+        if excluded is not None:  # by name (bad_labels / ouster_time), with the evidence
+            skip = SceneSkipped(scene, excluded[0], details=excluded[1])
             row.update(reason=skip.reason, details=skip.details)
             out["skip"] = skip.to_meta()
             return out
@@ -187,7 +304,7 @@ def inventory_scene(job: Tuple[str, str, Dict[str, Any]]) -> Dict[str, Any]:
             out["skip"] = skip.to_meta()
         else:
             row.update(status="selected", reason="")
-        if opts["label_stats"]:
+        if opts.get("label_stats", True):
             out["ego"], out["template"] = _label_stats(plan, archive)
             ego = out["ego"]
             row.update(
@@ -328,6 +445,28 @@ def write_inventory(
                 f"{entry['boxes']}\t{share:.3f}\t{json.dumps(dict(entry['flags']))}"
             )
     _write_lines(out_dir / "template_dims_candidates.tsv", template_lines)
+    # label sanity (R2-M4): every measured scene, with the tracks more than SUNKEN_DEPTH_M below the road
+    sanity_lines = [
+        "scene\tbatch\tstatus\treason\tframes\troad_planes\tnear_tracks\tlow_floor_tracks\tsunken_tracks\t"
+        "sunken_track_ids\tlow_floor_json"
+    ]
+    for r in results:
+        sanity = r.get("sanity")
+        if not sanity:
+            continue
+        row = r["row"]
+        sanity_lines.append(
+            "\t".join(
+                str(v)
+                for v in (
+                    row["scene"], row["batch"], row["status"], row.get("reason") or "", sanity["frames"],
+                    sanity["road_planes"], sanity["near_tracks"], len(sanity["low_floor"]), len(sanity["sunken"]),
+                    ",".join(sanity["sunken"]), json.dumps(sanity["low_floor_tracks"]),
+                )
+            )
+        )  # fmt: skip
+    _write_lines(out_dir / "label_sanity.tsv", sanity_lines)
+    sunken_scenes = sorted(r["row"]["scene"] for r in results if (r.get("sanity") or {}).get("sunken"))
     summary = {
         "candidates": len(rows),
         "selected": len(selected),
@@ -335,6 +474,12 @@ def write_inventory(
         "selected_batches_21_44": sum(1 for r in rows if r["status"] == "selected" and r["batch"] >= 21),
         "skipped_by_reason": dict(Counter(r.get("reason") for r in rows if r["status"] != "selected")),
         "failing_sensors": dict(Counter(s for r in rows for s in (r.get("failing_sensors") or "").split(",") if s)),
+        "label_sanity": {
+            "measured": sum(1 for r in results if r.get("sanity")),
+            "scenes_with_sunken_tracks": sunken_scenes,
+            # a scene with a sunken track that EXCLUDED_SCENES does not name yet (the converter would convert it)
+            "not_excluded": [sc for sc in sunken_scenes if sc not in EXCLUDED_SCENES],
+        },
     }
     if expected is not None:
         status = {r["scene"]: r for r in rows}
@@ -367,12 +512,20 @@ def write_inventory(
 @click.option("--min-labelled-seconds", type=float, default=MIN_LABELLED_SECONDS, show_default=True)
 @click.option("--max-pose-residual-m", type=float, default=POSE_MAX_RESIDUAL_M, show_default=True)
 @click.option("label_stats", "--label-stats/--no-label-stats", default=True, show_default=True)
+@click.option(
+    "sanity",
+    "--label-sanity/--no-label-sanity",
+    default=True,
+    show_default=True,
+    help="Tracks within 50 m labelled more than 1.5 m below the road with no LiDAR return (reads every Aeva file "
+    "of the label instants)",
+)
 @click.option("--expected-list", type=str, default=None, help="Compare the selection with this scene list")
 @click.option("--workers", type=int, default=1, show_default=True)
 @click.pass_context
 def truckdrive_inventory(
     ctx, sequence_ids, sequence_list, sensor_set, min_sensor_coverage, min_ego_label_share, trim_to_labels,
-    min_labelled_seconds, max_pose_residual_m, label_stats, expected_list, workers,
+    min_labelled_seconds, max_pose_residual_m, label_stats, sanity, expected_list, workers,
 ) -> None:  # fmt: skip
     """Raw-zip inventory of TruckDrive candidate scenes: selection, coverage, anchors, ego and template statistics."""
     root_dir, out_dir = ctx.obj.root_dir, UPath(ctx.obj.output_dir)
@@ -385,6 +538,7 @@ def truckdrive_inventory(
         min_labelled_seconds=min_labelled_seconds,
         max_pose_residual_m=max_pose_residual_m,
         label_stats=label_stats,
+        label_sanity=sanity,
     )
     jobs = [(root_dir, s, opts) for s in scenes]
     if workers > 1:

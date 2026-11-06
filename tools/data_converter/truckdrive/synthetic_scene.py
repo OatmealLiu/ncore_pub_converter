@@ -20,7 +20,9 @@ so the converter's interval holds exactly ``n_label_instants`` camera frames (5 
 Aeva frames (10 Hz). ``camera_coverage`` / ``aeva_coverage`` / ``ouster_coverage`` drop ``round((1 - f) * expected)``
 frames of a sensor from the middle of the run. ``ouster_mode`` "sweeps" writes one 100 ms Ouster sweep per Aeva frame,
 "packets" 3 ms packet files (batches 2-18). ``ego_shares`` removes an ego class's box from ``round((1 - f) * n)``
-label files.
+label files. ``structures`` adds vertical plates facing along track beside the route, seen consistently with the
+motion: by the Aeva as snapshots at the file timestamp and by the Ousters with per-point times file timestamp +
+``rel_time`` (``rel_time`` follows the azimuth over 100 ms; ``ouster_rel_offset_ns`` is added to every ``rel_time``).
 """
 
 from __future__ import annotations
@@ -39,12 +41,14 @@ from scipy.spatial.transform import Rotation
 
 from tools.data_converter.truckdrive.utils import (
     AEVA_N_COLUMNS,
+    AEVA_REFERENCE_FRAME,
     AEVA_SENSOR_FRAMES,
     CAMS11,
     CAMS15_EXTRA,
     OUSTER_N_COLUMNS,
     RADAR_N_COLUMNS,
     RADAR_SENSOR_FRAMES,
+    TFTree,
 )
 
 
@@ -106,6 +110,36 @@ def _jpeg(h: int, w: int, cap_px: int) -> bytes:
     return buf.getvalue()
 
 
+def plates(x_min: float, x_max: float, spacing_m: float = 10.0, step_m: float = 0.2) -> np.ndarray:
+    """Vertical plates (1.4 x 2.4 m, normal along x) every ``spacing_m`` on both sides of the route (|y| 6-7.4 m), in
+    the trajectory's world frame (the forward-center Aeva frame at time 0: x along the route, z up)"""
+    gy, gz = np.meshgrid(np.arange(6.0, 7.5, step_m), np.arange(-2.0, 0.5, step_m))
+    plate = np.stack([np.zeros(gy.size), gy.ravel(), gz.ravel()], axis=1)
+    xs = np.arange(x_min, x_max + 1e-9, spacing_m)
+    return np.concatenate([plate * [1.0, side, 1.0] + [x, 0.0, 0.0] for x in xs for side in (1, -1)])
+
+
+def _ouster_sweep(
+    world: np.ndarray, T_aeva_sensor: np.ndarray, t_ns: int, speed_mps: float, rel_offset_ns: int, max_range_m: float
+) -> np.ndarray:
+    """One sweep of the world points within ``max_range_m``: per-point time t_ns + rel (rel from the azimuth over
+    100 ms, plus ``rel_offset_ns``), each point in the sensor frame at its own time"""
+    T_sensor_aeva = np.linalg.inv(T_aeva_sensor)
+
+    def in_sensor(points: np.ndarray, t: np.ndarray) -> np.ndarray:
+        p_aeva = points - np.stack([speed_mps * t / 1e9, np.zeros_like(t), np.zeros_like(t)], axis=1)
+        return p_aeva @ T_sensor_aeva[:3, :3].T + T_sensor_aeva[:3, 3]
+
+    p0 = in_sensor(world, np.full(len(world), float(t_ns)))
+    near = np.linalg.norm(p0, axis=1) < max_range_m
+    rel = ((np.arctan2(p0[near, 1], p0[near, 0]) + np.pi) / (2 * np.pi) * 1e8).astype(np.int64) + rel_offset_ns
+    out = np.zeros((int(near.sum()), OUSTER_N_COLUMNS), dtype=np.float32)
+    out[:, :3] = in_sensor(world[near], (t_ns + rel).astype(np.float64))
+    out[:, 4] = rel
+    out[:, 5] = 100
+    return out
+
+
 def _dropped(indices: Sequence[int], coverage: Optional[float]) -> set:
     """``round((1 - f) * n)`` indices from the middle"""
     if coverage is None:
@@ -140,6 +174,8 @@ def make_scene(
     template_vehicle: bool = True,
     close_points_unit: Optional[int] = None,
     with_base_link: bool = True,
+    structures: bool = False,
+    ouster_rel_offset_ns: int = 0,
 ) -> Path:
     scene = Path(root) / scene_id
     scene.mkdir(parents=True, exist_ok=True)
@@ -186,12 +222,18 @@ def make_scene(
     road = road[np.hypot(road[:, 0], road[:, 1]) >= 4.0] - ref_in_velodyne
     unit_drop = {sid: _dropped(sorted(run), (aeva_coverage or {}).get(AEVA_SENSOR_FRAMES[sid])) for sid in aeva_ids}
     ouster_drop = {name: _dropped(sorted(run), (ouster_coverage or {}).get(name)) for name in OUSTER_NAMES}
+    world = plates(-70.0, speed_mps * n_frames * AEVA_PERIOD_NS / 1e9 + 70.0) if structures else np.zeros((0, 3))
+    tree = TFTree(tf)
+    T_aeva_ouster = {
+        name: tree.transform(f"lidar_ouster_{name}", AEVA_REFERENCE_FRAME) for name in OUSTER_NAMES if ouster
+    }
     with zipfile.ZipFile(scene / "lidar.zip", "w") as z:
         for i, (k, t) in enumerate(zip(sync, t_ns)):
             rows: List[np.ndarray] = []
             x_ego = speed_mps * t / 1e9
             plate = np.array([[150.0 - x_ego, 3.0 + dy, 1.0 + dz] for dy in (0, 0.3, 0.6) for dz in (0, 0.3, 0.6)])
-            pts = np.concatenate([road, plate])
+            seen = world - [x_ego, 0.0, 0.0]  # the plates in the Aeva frame at the file time (a snapshot)
+            pts = np.concatenate([road, plate, seen[np.linalg.norm(seen, axis=1) < 80.0]])
             for j, sid in enumerate(aeva_ids):
                 if i in unit_drop[sid]:
                     continue
@@ -219,10 +261,13 @@ def make_scene(
                             packet[:, 4] = np.linspace(0, 2e6, 20)
                             z.writestr(f"ouster/{name}/points/{k}_{t + p * 3_000_000}.bin", packet.tobytes())
                         continue
-                    sweep = np.zeros((200, OUSTER_N_COLUMNS), dtype=np.float32)
-                    sweep[:, :3] = road[:200] + [0.0, 0.0, -1.0]
-                    sweep[:, 4] = np.linspace(0, 1e8, 200)
-                    sweep[:, 5] = 100
+                    if structures:
+                        sweep = _ouster_sweep(world, T_aeva_ouster[name], t, speed_mps, ouster_rel_offset_ns, 60.0)
+                    else:
+                        sweep = np.zeros((200, OUSTER_N_COLUMNS), dtype=np.float32)
+                        sweep[:, :3] = road[:200] + [0.0, 0.0, -1.0]
+                        sweep[:, 4] = np.linspace(0, 1e8, 200) + ouster_rel_offset_ns
+                        sweep[:, 5] = 100
                     z.writestr(f"ouster/{name}/points/{k}_{t}.bin", sweep.tobytes())
 
     # --- radar (20 Hz) ---
