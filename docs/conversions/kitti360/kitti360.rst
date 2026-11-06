@@ -18,7 +18,9 @@ pair, two fisheye cameras, a Velodyne HDL-64E, a SICK push-broom lidar, GPS/IMU 
 boxes; it has no radar. Each drive is cut into ~20 s segments (10-30 s), one NCore sequence each, with ID
 ``<drive>_<first frame:06d>``: runs of frames that are posed (or inside a pose gap of at most 1 s, bridged with
 explicit poses), have every sensor and lie inside the annotation windows. The plan (segments and dropped frames
-with their reasons) is written by ``--plan-only`` and recorded in each segment's metadata.
+with their reasons) is written by ``--plan-only`` and recorded in each segment's metadata. The 2.0 conversion
+covers 336 of the 338 planned segments (``valid_segments.txt``): drive 0002's box annotation ends inside
+``2013_05_28_drive_0002_sync_015818``, so it and ``..._016009`` are left out (``excluded_segments.txt``).
 
 Ego Poses
 ^^^^^^^^^

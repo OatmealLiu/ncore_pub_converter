@@ -1,0 +1,8 @@
+# KITTI-360 segments of the 2.0 plan left out of the conversion (not in valid_segments.txt), with the measurement that
+# excluded them (round-3 review R3-1, 2026-11-06; scan of all 338 planned segments with the converter's code,
+# tmp_outputs/ds_k360scan_segments.tsv). Drive 0002's box annotation ends inside 015818: the earlier 0002 segments
+# hold static and dynamic boxes in every frame, 015818 holds static boxes in 68 of its 191 frames and no dynamic box,
+# 016009 (215 frames) holds no box. Both would teach detection and occupancy false negatives, and 016009 has no
+# cuboid component at all (validator cuboids FAIL).
+2013_05_28_drive_0002_sync_015818 frames_without_box=123/191 dynamic_boxes=0
+2013_05_28_drive_0002_sync_016009 frames_without_box=215/215 boxes=0

@@ -33,9 +33,12 @@ bazel run //tools/data_converter/kitti360 -- \
     --sequence-list $PWD/tools/data_converter/kitti360/valid_scenes.txt
 ```
 
-`valid_segments.txt` lists the 338 segments of the 2.0 plan (`convert_args_ncorev2.txt`; `--plan-only` on the
-raw data of all 9 drives, 2026-11-05): 0000 55, 0002 57, 0003 5, 0004 42, 0005 33, 0006 47, 0007 14, 0009 70,
-0010 15 segments of 10.4-29.8 s. Re-plan and compare it when the planner or its arguments change.
+The 2.0 plan (`convert_args_ncorev2.txt`; `--plan-only` on the raw data of all 9 drives, 2026-11-05) has 338
+segments of 10.4-29.8 s: 0000 55, 0002 57, 0003 5, 0004 42, 0005 33, 0006 47, 0007 14, 0009 70, 0010 15.
+`valid_segments.txt` lists the 336 that are converted. `excluded_segments.txt` names the other 2 with their
+measurement (round-3 review R3-1): drive 0002's box annotation ends inside `2013_05_28_drive_0002_sync_015818`
+(static boxes in 68 of its 191 frames, no dynamic box), and `..._016009` holds no box at all. Re-plan and compare
+the list when the planner or its arguments change.
 
 ### Convert one segment (or its first frames)
 
@@ -52,7 +55,7 @@ bazel run //tools/data_converter/kitti360 -- \
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--sequence-id` | all | Drive(s) (all their segments) or segment(s) `<drive>_<first frame:06d>` to convert (repeatable) |
-| `--sequence-list` | None | Text file with one drive or segment id per line (`valid_scenes.txt`: the 9 drives; `valid_segments.txt`: their segments) |
+| `--sequence-list` | None | Text file with one drive or segment id per line (`valid_scenes.txt`: the 9 drives; `valid_segments.txt`: the 336 segments that are converted) |
 | `--store-type` | itar | Output store format (itar or directory) |
 | `--profile` | separate-sensors | Component group assignment profile |
 | `--sequence-meta/--no-sequence-meta` | enabled | Generate sequence meta JSON |
