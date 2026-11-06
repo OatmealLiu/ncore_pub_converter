@@ -16,6 +16,7 @@
 """Data-free unit tests for the CADC converter utilities."""
 
 import io
+import json
 import tempfile
 import unittest
 
@@ -32,8 +33,10 @@ from tools.data_converter.cadc.utils import (
     STATIC_CLASSES,
     CadcUndistorter,
     CameraCalibration,
+    LabelledFrameDropped,
     RawStream,
     cadc_box_to_bbox3_array,
+    drop_decoded_frame,
     encode_png,
     ideal_params_from_calib,
     list_sequences,
@@ -51,7 +54,7 @@ from tools.data_converter.cadc.utils import (
     stored_camera_params,
     sweep_point_times_us,
 )
-from tools.data_converter.converter_utils import load_rig_origin
+from tools.data_converter.converter_utils import FrameAccounting, load_rig_origin
 
 
 # camera_F (CAM00) of 2019_02_27 (calib/00.yaml)
@@ -327,6 +330,22 @@ class TestCadcRaw(unittest.TestCase):
         meta = origin.to_meta()
         self.assertEqual(type(origin).from_meta(meta).to_meta(), meta)
         self.assertEqual(meta["source_frame"], "cadc:base_link")
+        # CADC-A2 / A3: the accepted constant, groups by cadc_date, the two known road-height false FAILs
+        config = json.loads(path.read_text())
+        self.assertIn("accepted by the user", config["measurement"]["decision"])
+        self.assertTrue(all(len(g) == 10 and g[4] == "_" for g in config["measurement"]["groups"]))
+        known = config["known_validator_fails"]
+        self.assertEqual(sorted(known), ["2019_02_27_0045", "2019_02_27_0046"])
+        self.assertTrue(all(list(checks) == ["rig_road_height"] for checks in known.values()))
+
+    def test_labelled_frame_drop_raises(self):
+        """CADC-A5: a frame between labels is counted as dropped; a frame of a label instant raises"""
+        accounting = FrameAccounting(source_frames=3, kept=3)
+        drop_decoded_frame(accounting, "outside_interval", -1, "lidar frame 4")
+        self.assertEqual((accounting.kept, accounting.dropped), (2, {"outside_interval": 1}))
+        with self.assertRaises(LabelledFrameDropped):
+            drop_decoded_frame(accounting, "non_monotonic_window", 0, "lidar frame 5")
+        self.assertEqual((accounting.kept, accounting.dropped), (2, {"outside_interval": 1}))
 
     def test_model_switch(self):
         cam = CAM00_2019

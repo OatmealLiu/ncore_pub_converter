@@ -57,6 +57,7 @@ from tools.data_converter.cadc.utils import (
     read_timestamps_us,
     split_sequence_id,
 )
+from tools.data_converter.compare_sequences import compare
 from tools.data_converter.converter_test_utils import (
     pose_invariance_problems,
     rig_origin_metadata_problems,
@@ -321,6 +322,7 @@ class TestCadcConverter(unittest.TestCase):
 
     def test_cuboids_shift_with_rig(self):
         source, dataset = _cuboids_by_key(self._source_conversion()), _cuboids_by_key(self.meta)
+        self.assertTrue(source, "no cuboids: the comparison would pass vacuously")
         self.assertEqual(set(source), set(dataset))
         for key, a in source.items():
             b = dataset[key]
@@ -379,9 +381,13 @@ class TestCadcRaw10Hz(unittest.TestCase):
 
     def test_cuboids_equal_labelled(self):
         raw, lab = _cuboids_by_key(self.raw_meta), _cuboids_by_key(self.lab_meta)
+        self.assertTrue(lab, "no labelled cuboids: the comparison would pass vacuously")
         self.assertEqual(set(raw), set(lab))
-        problems = pose_invariance_problems(self.lab_meta, self.raw_meta)
-        self.assertFalse([p for p in problems if p.startswith("cuboids")], problems)
+        # world_global box poses follow the RTK vs the labelled NovAtel poses: the spec tolerance 0.02 m (and the
+        # converter's pose-source bound 0.1 deg), not 1e-3 m / 0.01 deg
+        report = compare(self.lab_meta, self.raw_meta, 10, tol_m=0.02, tol_deg=0.1)
+        self.assertEqual(report["cuboids"].get("matched"), len(lab))
+        self.assertFalse([p for p in report["problems"] if p.startswith("cuboids")], report["problems"])
 
     def test_poses(self):
         _, ts = list(self.reader.open_component_readers(PosesComponent.Reader).values())[0].get_dynamic_pose(
@@ -392,6 +398,7 @@ class TestCadcRaw10Hz(unittest.TestCase):
         np.testing.assert_allclose(
             raw_meta["world_global_origin_lat_lon_ellipsoidal_height"],
             lab_meta["world_global_origin_lat_lon_ellipsoidal_height"],
+            rtol=0,  # the default rtol 1e-7 is ~0.5 m in latitude / longitude
             atol=1e-9,
         )
         poses = list(self.reader.open_component_readers(PosesComponent.Reader).values())[0]

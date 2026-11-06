@@ -6,8 +6,10 @@ SPDX-License-Identifier: Apache-2.0
 # CADC to NCore V4 Converter
 
 Converts the [CADC](http://cadcd.uwaterloo.ca/) (Canadian Adverse Driving Conditions) dataset to NCore V4
-format: either the 3.3 Hz labelled release (`--frames labelled`) or the 10 Hz raw streams inside each drive's label
-span (`--frames raw10hz`, the mode of the v2 conversion, `convert_args_ncorev2.txt`). The converter reads the CADC files (PNG images, lidar `.bin`, NovAtel text records, calibration yaml and
+format. The production (v2) conversion converts the 3.3 Hz labelled release (`--frames labelled`,
+`convert_args_ncorev2.txt`; user decision 2026-11-05, training and evaluation run at 3.3 Hz). The 10 Hz raw streams
+inside each drive's label span (`--frames raw10hz`) remain an option that is not used for production and needs the
+raw release. The converter reads the CADC files (PNG images, lidar `.bin`, NovAtel text records, calibration yaml and
 `3d_ann.json`) directly and does not depend on the official devkit (vendored in `cadc_devkit/` for reference only).
 
 ## Requirements
@@ -15,7 +17,7 @@ span (`--frames raw10hz`, the mode of the v2 conversion, `convert_args_ncorev2.t
 - The labeled CADC release downloaded locally, organised as
   `{root}/{date}/{calib, {drive}/{3d_ann.json, labeled/{image_00..07, lidar_points, novatel}}}`
   (3 dates, 75 drives; `root` is the `cadcd/` folder created by the devkit's `download_cadcd.py`)
-- `--frames raw10hz` also needs the raw release next to it: `raw.zip` of every drive (devkit `download_cadcd.py`
+- (unused option) `--frames raw10hz` also needs the raw release next to it: `raw.zip` of every drive (devkit `download_cadcd.py`
   with `labeled = False`, about 500 GB) extracted to `{root}/{date}/{drive}/raw/{image_00..07, lidar_points_corrected,
   novatel_rtk, ...}` (folder name: `--raw-subdir`). Check it with `//tools/data_converter/cadc:inspect_raw`.
 - Python packages: `pyyaml`, `numpy`, `pillow`, `torch` (already NCore dependencies); no `utm`, no OpenCV
@@ -27,7 +29,8 @@ bazel run //tools/data_converter/cadc -- \
     --root-dir /path/to/cadcd \
     --output-dir /path/to/output \
     cadc-v4 \
-    --sequence-list $PWD/tools/data_converter/cadc/valid_scenes.txt
+    --sequence-list $PWD/tools/data_converter/cadc/valid_scenes.txt \
+    $(cat tools/data_converter/cadc/convert_args_ncorev2.txt)
 ```
 
 ### Convert a single drive
@@ -50,7 +53,7 @@ bazel run //tools/data_converter/cadc -- \
 | `--profile` | separate-sensors | Component group assignment profile |
 | `--sequence-meta/--no-sequence-meta` | enabled | Generate sequence meta JSON |
 | `--min-box-points` | 1 | Drop cuboids whose dataset-provided `points_count` is below this value (`0` keeps all) |
-| `--frames` | labelled | `labelled`: the 3.3 Hz labelled release; `raw10hz`: the 10 Hz raw streams from the first to the last label instant |
+| `--frames` | labelled | `labelled`: the 3.3 Hz labelled release (production); `raw10hz` (unused option): the 10 Hz raw streams from the first to the last label instant |
 | `--raw-subdir` | raw | Folder of the extracted `raw.zip` in a drive folder |
 | `--raw-pose-source` | novatel_rtk | raw10hz poses: post-processed RTK records (100 Hz) or real-time INSPVAX (`novatel`, 20 Hz) |
 | `--raw-lidar-source` | corrected | raw10hz sweeps: `lidar_points_corrected` (de-skewed by the converter) or `lidar_points` (stored as read) |
@@ -72,12 +75,22 @@ converted. One NCore sequence per drive; its id is `<date>_<drive>` (e.g. `2019_
   (3n - 2 frames for n labels); labelled frames are the raw records at equal timestamps (matched exactly, a miss
   raises). Every source frame is counted in the sensor's `frame_accounting` (window `label_window`: frames before
   the first and after the last label are `outside_window`), and frames record `cadc_frame_index` (source index) and
-  `cadc_labelled_index` (-1 between labels). The sequence meta records `cadc_frames`, `cadc_sources`,
+  `cadc_labelled_index` (-1 between labels). A sensor frame of a label instant is never dropped silently: a LiDAR
+  window or camera timestamp that would be skipped while decoding (`non_monotonic_window`, `outside_interval`,
+  `non_increasing_timestamp`) fails the drive (`LabelledFrameDropped`) instead of leaving its cuboids without data. The sequence meta records `cadc_frames`, `cadc_sources`,
   `cadc_label_period_us` and, in raw mode, `label_window` (policy `cadc_label_span`).
 - **Rig**: CADC `base_link` (rear-axle centre, x forward, y left, z up; CADC paper Sec. IV), the vehicle frame of the
   calibration, moved straight down onto the road: the stored rig origin is `base_link + (0, 0, -h)` with the dataset
   constant `h` of `rig_origin.json` (measured with `//tools/data_converter:measure_rig_origin` over all 75 old
-  conversions; one vehicle, one calibration). It is recorded in the sequence meta `rig_origin`; extrinsics, the
+  conversions, `--group-key cadc_date`; one vehicle, one calibration): h = 0.32 m (median road z -0.322 m, IQR
+  0.053 m; by date 2018_03_06 -0.310 m, 2018_03_07 -0.324 m, 2019_02_27 -0.324 m: within 0.014 m, so no date switch;
+  the 2018 roads are bare, the 2019 roads snow-covered). The IQR misses the 0.04 m rule because of snow-road fit
+  noise; the constant was accepted by the user on 2026-11-05.
+- **Known validator FAILs**: `2019_02_27_0045` (road z +0.317 m after the constant) and `2019_02_27_0046` (+0.267 m)
+  FAIL `rig_road_height` whatever constant is used: their road fits catch snowbanks (per-frame p10 -0.34 / -0.27 m
+  matches the constant). `rig_origin.json` lists them under `known_validator_fails`; the converter writes the entry
+  into their sequence meta (`known_validator_fails`), and the validator reports the check as `KNOWN_FAIL`, apart
+  from real failures (exit code 0 if nothing else FAILs). It is recorded in the sequence meta `rig_origin`; extrinsics, the
   trajectory, `world -> world_global` and the `rig` cuboids are re-expressed in the moved frame, and every sensor and
   cuboid pose in `world_global` is unchanged. `T_BASELINK_LIDAR` is a pure translation: the lidar sits 1.037 m
   forward of and 1.927 m above base_link, so 1.927 + h above the stored rig origin.
@@ -103,9 +116,10 @@ converted. One NCore sequence per drive; its id is `<date>_<drive>` (e.g. `2019_
   `image_01` / `camera_FR`, `camera_right_front` = `image_02` / `camera_RF`, `camera_right_back` = `image_03` /
   `camera_RB`, `camera_back` = `image_04` / `camera_B`, `camera_left_back` = `image_05` / `camera_LB`,
   `camera_left_front` = `image_06` / `camera_LF`, `camera_front_left` = `image_07` / `camera_FL`). The labeled images
-  are already undistorted (long edges are straighter in raw pixels than after re-applying the calibration's
-  undistortion, and lidar overlays fit a plain pinhole better), so an ideal pinhole from `K` is stored (the small
-  skew, <= 0.6 px, is dropped). The plumb_bob coefficients are kept as provenance in the camera meta data
+  are treated as undistorted, as the CADC paper states, and stored as an ideal pinhole from `K` (the small skew,
+  <= 0.6 px, is dropped): the camera model `IdealPinhole(K)` was accepted by the user on 2026-11-05. The data do not
+  confirm it: the LiDAR-edge check below finds no camera DISTORTED, but only 6 of 16 camera groups pass as
+  UNDISTORTED, and the raw-identity check (CADC-V3) was not run because the raw release is not used. The plumb_bob coefficients are kept as provenance in the camera meta data
   (`cadc_plumb_bob_distortion`; 4 values for `image_04`/`image_06`). Global shutter. Calibration is read per date
   (only `CAM00` moved on 2019_02_27). The undistortion check `//tools/data_converter/cadc:check_undistortion
   lidar-edges` scans LiDAR depth edges in the image periphery against the calibration's distortion scaled by alpha
@@ -113,8 +127,8 @@ converted. One NCore sequence per drive; its id is `<date>_<drive>` (e.g. `2019_
   snowiest drive (2019_02_27_0070) all eight are UNDISTORTED (alpha -0.25 ... +0.15, control 0.70 ... 1.15); on the
   six low-snow drives of the spec (2018 and 2019 groups) every camera's alpha lies in -0.35 ... +0.40, 6 of 16
   camera-groups pass the strict UNDISTORTED ratio and 10 are INCONCLUSIVE (control alpha in 0.7 ... 1.3 for 15 of
-  16). The verdict is kept in the camera meta `cadc_image_geometry`; `raw-identity` (labelled vs undistorted raw
-  images) is the definitive check once the raw release is available. In raw mode the raw (distorted RGB24) PNGs are undistorted by the converter with
+  16). The decision and this evidence are kept in the camera meta `cadc_image_geometry`; `raw-identity` (labelled
+  vs undistorted raw images) would be the definitive check but needs the raw release. In raw mode the raw (distorted RGB24) PNGs are undistorted by the converter with
   `Rectificator(OpenCV pinhole(K, D) -> ideal pinhole(K))` (bilinear) into exactly the labelled geometry and
   re-encoded as PNG (`cadc_image_source`, `cadc_png_compress_level`); `raw-identity` compares them with the labelled
   images.

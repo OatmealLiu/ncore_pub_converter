@@ -16,15 +16,17 @@
   ],
   "nominal": {
     "axle_height_m": 0.34,
-    "source": "rear-axle centre; Lincoln MKZ loaded tyre radius (tyre size not verified); provisional h 0.35 (probe 2019_02_27_0070 fused plane -0.353) until measure_rig_origin over all 75 drives"
+    "source": "rear-axle centre; Lincoln MKZ loaded tyre radius (tyre size not verified)"
   },
   "measurement": {
-    "tool": "measure_rig_origin (fused capture-time LiDAR road plane, 4-15 m ring, validator estimate_road_plane)",
-    "converter_commit": "e820495204 (old conversions, source rig frame)",
+    "tool": "measure_rig_origin --group-key cadc_date --nominal-m 0.34 (fused capture-time LiDAR road plane, 4-15 m ring, validator estimate_road_plane)",
+    "measured_with_commit": "5ec8e4010b (tool); old conversions made with e820495204 (source rig frame)",
+    "source_json": "ncoreV4_conversion_logs/_rig_origin/cadc_bydate_20261105_143613/road_cadc.json",
     "date": "2026-11-05",
     "input_root": "/lustre/fs12/portfolios/nvr/projects/nvr_dvl_research/users/mingxuanl/datasets/ncoreV4/cadc",
     "sequences": 75,
     "road_frames": 12,
+    "group_key": "cadc_date",
     "road_z_median_m": -0.322,
     "road_z_iqr_m": 0.053,
     "road_z_p10_p90_m": [
@@ -32,17 +34,33 @@
       -0.245
     ],
     "groups": {
-      "2018": {
-        "n": 18,
-        "median_m": -0.314
+      "2018_03_06": {
+        "n": 12,
+        "median_m": -0.31,
+        "iqr_m": 0.054
+      },
+      "2018_03_07": {
+        "n": 6,
+        "median_m": -0.324,
+        "iqr_m": 0.034
       },
       "2019_02_27": {
         "n": 57,
-        "median_m": -0.324
+        "median_m": -0.324,
+        "iqr_m": 0.053
       }
     },
     "rule_met": false,
-    "rule_note": "IQR 0.053 > 0.04 (snow-covered roads, single vehicle and calibration); 2018 / 2019 medians 0.010 apart (< 0.05: no date switch); h = 0.32 within the 0.30-0.42 sanity band. User review."
+    "rule_note": "IQR 0.053 > 0.04 (snow-road fit noise; single vehicle and calibration); the date medians lie within 0.014 m (< 0.05: no date switch; the 2018 dates have bare roads, 2019 snow); h = 0.32 within 0.02 m of the nominal 0.34 and inside the 0.30-0.42 sanity band",
+    "decision": "One constant -0.32 m for both dates, accepted by the user on 2026-11-05: the IQR rule (<= 0.04 m) is missed because of snow-road fit noise (both date groups spread alike), the 2018 (bare road) and 2019 (snow) medians are 0.01 m apart (< 0.05: no date switch), and h = 0.32 is within 0.02 m of the nominal 0.34 and inside the 0.30-0.42 sanity band."
   },
-  "vehicle": null
+  "vehicle": null,
+  "known_validator_fails": {
+    "2019_02_27_0045": {
+      "rig_road_height": "road fit catches snowbanks: median road z +0.317 m after -0.32 (per-frame p10 -0.34 m, p90 +1.38 m; p10 matches the constant); listed per round-1 review decision item 1"
+    },
+    "2019_02_27_0046": {
+      "rig_road_height": "road fit catches snowbanks: median road z +0.267 m after -0.32 (per-frame p10 -0.27 m, p90 +0.04 m; p10 matches the constant); listed per round-1 review decision item 1"
+    }
+  }
 }

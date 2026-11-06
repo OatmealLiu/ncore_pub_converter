@@ -5,8 +5,9 @@ CADC Dataset
 ============
 
 The NCore CADC tool converts the `Canadian Adverse Driving Conditions (CADC) <http://cadcd.uwaterloo.ca/>`_ dataset
-into NCore V4 format, either the labelled release (~3.3 Hz) or the 10 Hz raw streams inside each drive's label span
-(``--frames raw10hz``). It reads the CADC files (PNG images, lidar ``.bin``,
+into NCore V4 format. The production conversion uses the labelled release at ~3.3 Hz (``--frames labelled``,
+``convert_args_ncorev2.txt``); the 10 Hz raw streams inside each drive's label span (``--frames raw10hz``) remain an
+unused option that needs the raw release. It reads the CADC files (PNG images, lidar ``.bin``,
 NovAtel text records, calibration yaml and ``3d_ann.json``) directly and does not depend on the official devkit.
 
 .. _cadc_data_conventions:
@@ -26,7 +27,9 @@ Post-processed NovAtel records (latitude, longitude, altitude + undulation, roll
 ECEF into a true-north local ENU frame anchored at the first labelled fix of the drive (raw mode: the 100 Hz
 post-processed RTK records). The rig is CADC's ``base_link`` (rear-axle centre, x forward, y left, z up) moved
 straight down onto the road by the dataset constant of ``tools/data_converter/cadc/rig_origin.json``, recorded in the
-sequence meta ``rig_origin``. The first labelled rig pose is stored as the static ``world -> world_global`` pose, so
+sequence meta ``rig_origin`` (0.32 m below ``base_link``; drives 2019_02_27_0045 and 2019_02_27_0046 are known
+``rig_road_height`` false failures, reported as ``KNOWN_FAIL``, because their road fits catch snowbanks). The first
+labelled rig pose is stored as the static ``world -> world_global`` pose, so
 ``world_global`` is that local ENU frame. The NovAtel records are kept as poses generic data.
 
 Camera Sensors
@@ -35,8 +38,11 @@ Camera Sensors
     2. **camera_right_front**, **camera_right_back**, **camera_back**, **camera_left_back**,
        **camera_left_front** -- around the vehicle, 1280x1024
 
-The labeled images are already undistorted (confirmed by a LiDAR-edge check in the image periphery), so intrinsics
-are stored as :class:`~ncore.data.IdealPinholeCameraModelParameters` with global shutter; the calibration's plumb_bob
+The labeled images are treated as undistorted, as the CADC paper states, and intrinsics are stored as
+:class:`~ncore.data.IdealPinholeCameraModelParameters` with global shutter (decision of 2026-11-05). This is not
+confirmed by the data: a LiDAR-edge check in the image periphery found no camera distorted (8/8 undistorted on drive
+2019_02_27_0070, 6 of 16 camera groups undistorted and 10 inconclusive on six low-snow drives), and the raw-identity
+check was not run because the raw release is not used; the calibration's plumb_bob
 coefficients are kept as provenance in the camera meta data. In raw mode the distorted raw images are undistorted by
 the converter into the same geometry. Calibration is read per recording date.
 
@@ -65,6 +71,7 @@ Usage
         --root-dir /path/to/cadcd \
         --output-dir /path/to/output \
         cadc-v4 \
-        --sequence-list $PWD/tools/data_converter/cadc/valid_scenes.txt
+        --sequence-list $PWD/tools/data_converter/cadc/valid_scenes.txt \
+        --frames labelled
 
 See ``tools/data_converter/cadc/README.md`` for all options.

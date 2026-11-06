@@ -109,12 +109,15 @@ TIMESTAMPS_NOTE = (
     "(inferred, see spec 05_cadc 1.4)"
 )
 LABEL_PERIOD_US = 300_000
-# Camera component meta "cadc_image_geometry": the result of the undistortion check (check_undistortion.py)
+# Camera component meta "cadc_image_geometry": the camera model decision and its evidence (check_undistortion.py)
 IMAGE_GEOMETRY_NOTE = (
-    "undistorted (new camera matrix K); LiDAR-edge check 2026-11-05: no camera DISTORTED, alpha -0.35..+0.40 on "
-    "all 8 cameras of 6 low-snow drives (6/16 UNDISTORTED, 10 INCONCLUSIVE) and 8/8 UNDISTORTED on 2019_02_27_0070; "
-    "raw-identity check pending (needs the raw release)"
+    "undistorted (new camera matrix K) as the CADC paper states; stored as IdealPinhole(K), accepted by the user "
+    "2026-11-05. Not confirmed by the data: the LiDAR-edge check (2026-11-05) found no camera DISTORTED (8/8 "
+    "UNDISTORTED on 2019_02_27_0070; 6/16 UNDISTORTED and 10 INCONCLUSIVE on all 8 cameras of 6 low-snow drives, "
+    "alpha -0.35..+0.40); the raw-identity check (CADC-V3) was not run (no raw release)"
 )
+# lidar -> base_link: a pure translation, identical in the calib extrinsics.yaml of all three dates
+T_BASELINK_LIDAR_TRANSLATION_M: Tuple[float, float, float] = (1.036723, 0.0, 1.927344)
 
 # Raw streams a raw10hz conversion needs (folders of the extracted raw.zip)
 RAW_REQUIRED_STREAMS: Tuple[str, ...] = ("lidar_points_corrected", "novatel_rtk") + tuple(
@@ -268,6 +271,19 @@ def read_lidar(path: UPath) -> np.ndarray:
     """``lidar_points/data/<frame>.bin`` -> [N, 4] float32 (x, y, z, intensity in [0, 1]) in the lidar frame."""
     with path.open("rb") as f:
         return np.frombuffer(f.read(), dtype=np.float32).reshape(-1, 4)
+
+
+class LabelledFrameDropped(RuntimeError):
+    """A sensor frame of a label instant would be dropped while decoding: its cuboids would lose their data"""
+
+
+def drop_decoded_frame(accounting: FrameAccounting, reason: str, labelled_index: int, what: str) -> None:
+    """Count a frame dropped while decoding (``non_monotonic_window``, ``outside_interval``, ...). A frame of a label
+    instant (``labelled_index >= 0``) raises ``LabelledFrameDropped`` instead: its cuboids would be written without it."""
+    if labelled_index >= 0:
+        raise LabelledFrameDropped(f"{what}: the frame of label instant {labelled_index} would be dropped ({reason})")
+    accounting.kept -= 1
+    accounting.drop(reason)
 
 
 # --- Geometry -------------------------------------------------------------------------------------

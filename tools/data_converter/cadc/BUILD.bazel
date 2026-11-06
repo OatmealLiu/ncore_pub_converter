@@ -26,6 +26,8 @@ exports_files([
 py_library(
     name = "pylib_utils",
     srcs = ["utils.py"],
+    # also used by //tools/data_converter/cadc_clear (same vehicle, sensors and conventions)
+    visibility = ["//tools/data_converter/cadc_clear:__pkg__"],
     deps = [
         requirement("numpy"),
         requirement("pillow"),
@@ -135,6 +137,7 @@ pytest_test(
         requirement("pillow"),
         requirement("universal_pathlib"),
         "//ncore:pylib",
+        "//tools/data_converter:pylib_compare_sequences",
         "//tools/data_converter:pylib_converter_test_utils",
         "//tools/data_converter:pylib_converter_utils",
         "//tools/data_converter:pylib_validate_sequence",

@@ -60,6 +60,7 @@ from tools.data_converter.cadc.utils import (
     CadcUndistorter,
     Calibration,
     cadc_box_to_bbox3_array,
+    drop_decoded_frame,
     encode_png,
     list_sequences,
     match_timestamps,
@@ -91,6 +92,7 @@ from tools.data_converter.converter_utils import (
     load_rig_origin,
     longest_label_run,
     points_to_rays,
+    read_rig_origin_config,
     restrict_pose_timeline,
     select_sequence_ids,
     sequence_meta_extras,
@@ -199,11 +201,13 @@ class CadcInputs:
 class CadcConverter4(FileBasedDataConverter):
     """Dataset preprocessing class for converting labeled CADC drives to NCore V4.
 
-    One NCore sequence per drive (``<date>_<drive>``, e.g. ``2019_02_27_0033``). ``--frames labelled``: 50-100
-    frames at ~3.3 Hz (every third 10 Hz lidar sweep), each with one lidar sweep, eight camera images and one
-    NovAtel record. ``--frames raw10hz``: the 10 Hz raw streams from the first to the last label instant (raw
-    records at the labelled timestamps), 100 Hz post-processed RTK poses, raw images undistorted by the converter
-    into the labelled geometry; labels stay at the 3.3 Hz label instants.
+    One NCore sequence per drive (``<date>_<drive>``, e.g. ``2019_02_27_0033``). ``--frames labelled`` (the
+    production mode, ``convert_args_ncorev2.txt``): 50-100 frames at ~3.3 Hz (every third 10 Hz lidar sweep), each
+    with one lidar sweep, eight camera images and one NovAtel record. ``--frames raw10hz`` (an option, unused for
+    production; needs the raw release): the 10 Hz raw streams from the first to the last label instant (raw records
+    at the labelled timestamps), 100 Hz post-processed RTK poses, raw images undistorted by the converter into the
+    labelled geometry; labels stay at the 3.3 Hz label instants. A sensor frame of a label instant is never dropped
+    silently: the drive fails instead (``LabelledFrameDropped``).
 
     - Rig: CADC ``base_link`` (rear-axle centre, x forward, y left, z up; CADC paper Sec. IV) moved straight down
       onto the road by the dataset constant of ``rig_origin.json`` (``RigOriginPosesWriter`` re-expresses
@@ -218,9 +222,9 @@ class CadcConverter4(FileBasedDataConverter):
       the frame timestamp (phase-lock angle, forward). Per-point times are derived from the azimuth progression
       and the points are de-skewed back to raw per-point-time rays. Intensity is already in [0, 1]; no structured
       model (``model_element=None``).
-    - Cameras: eight 1280x1024 PNG cameras sharing the frame timestamp. The labelled images are undistorted
-      (new camera matrix ``K``), so an ideal pinhole from ``K`` is stored (skew dropped); the plumb_bob
-      coefficients are kept as provenance. Global shutter. Per-date calibration (only ``CAM00`` moved on
+    - Cameras: eight 1280x1024 PNG cameras sharing the frame timestamp. The labelled images are treated as
+      undistorted (new camera matrix ``K``, CADC paper; accepted 2026-11-05, not confirmed by the data), so an ideal
+      pinhole from ``K`` is stored (skew dropped); the plumb_bob coefficients are kept as provenance. Global shutter. Per-date calibration (only ``CAM00`` moved on
       2019_02_27).
     - Cuboids: lidar frame at the label instant (labelled LiDAR timestamp), stored relative to ``rig`` at that
       time; length is ``dimensions.y`` (box heading), width ``dimensions.x``, yaw about z. Track ids are
@@ -499,6 +503,8 @@ class CadcConverter4(FileBasedDataConverter):
         rig_origin = load_rig_origin(
             RIG_ORIGIN_JSON, mode=self.rig_origin_mode, offset_override_m=self.rig_origin_offset
         )
+        # validator FAILs known for this drive (rig_origin.json): reported as KNOWN_FAIL, apart from real failures
+        known_fails = (read_rig_origin_config(RIG_ORIGIN_JSON)[0].get("known_validator_fails") or {}).get(sequence_id)
 
         # --- Writers ------------------------------------------------------------------------------
         component_groups = ComponentGroupAssignments.create(
@@ -528,6 +534,7 @@ class CadcConverter4(FileBasedDataConverter):
                 "cadc_label_period_us": LABEL_PERIOD_US,
                 "cadc_timestamps": TIMESTAMPS_NOTE,
                 **({"label_window": inputs.label_window} if inputs.label_window is not None else {}),
+                **({"known_validator_fails": known_fails} if known_fails else {}),
                 **sequence_meta_extras(
                     provenance=self.provenance, rig_origin=rig_origin, static_classes=STATIC_CLASSES
                 ),
@@ -664,8 +671,7 @@ class CadcConverter4(FileBasedDataConverter):
             ) or not inside:
                 reason = "non_monotonic_window" if inside else "outside_interval"
                 self.logger.warning(f"lidar frame {f.source_index}: window {frame_ts} skipped ({reason})")
-                accounting.kept -= 1
-                accounting.drop(reason)
+                drop_decoded_frame(accounting, reason, f.labelled_index, f"lidar frame {f.source_index}")
                 continue
             last_frame_ts = frame_ts
 
@@ -761,8 +767,7 @@ class CadcConverter4(FileBasedDataConverter):
                 if ts <= last_ts or ts not in sequence_timestamp_interval_us:
                     reason = "non_increasing_timestamp" if ts <= last_ts else "outside_interval"
                     self.logger.warning(f"{camera_id} frame {f.source_index}: skipped ({reason})")
-                    accounting.kept -= 1
-                    accounting.drop(reason)
+                    drop_decoded_frame(accounting, reason, f.labelled_index, f"{camera_id} frame {f.source_index}")
                     continue
                 last_ts = ts
                 if undistorter is not None:
@@ -819,6 +824,8 @@ class CadcConverter4(FileBasedDataConverter):
         self.logger.info(f"Dropped {dropped_points} cuboids with fewer than {self.min_box_points} lidar points")
         if unmapped:
             self.logger.warning(f"Skipped cuboids with unmapped labels: {unmapped}")
+        # storage order = time order, so every track's stamps increase (validator cuboid_track_time)
+        observations.sort(key=lambda o: o.timestamp_us)
 
         if observations:
             store_writer.register_component_writer(

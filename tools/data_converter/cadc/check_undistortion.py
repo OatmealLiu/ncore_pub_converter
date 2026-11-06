@@ -40,7 +40,7 @@ import json
 import logging
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import click
 import numpy as np
@@ -336,7 +336,9 @@ def _redistorter(intrinsics: Tuple[float, float, float, float], coeffs: np.ndarr
     )
 
 
-def scan_sequence(meta_path: str, frames: int, control: bool) -> Dict[str, Any]:
+def scan_sequence(
+    meta_path: str, frames: int, control: bool, distortion: Optional[Mapping[str, Sequence[float]]] = None
+) -> Dict[str, Any]:
     """Scans of every camera of one converted CADC sequence (and the re-distorted control)"""
     reader = SequenceComponentGroupsReader([UPath(meta_path)])
     loader = SequenceLoaderV4(reader)
@@ -378,7 +380,13 @@ def scan_sequence(meta_path: str, frames: int, control: bool) -> Dict[str, Any]:
         fx, fy = (float(x) for x in params.focal_length)
         cx, cy = (float(x) for x in params.principal_point)
         w, h = (int(x) for x in params.resolution)
-        coeffs = np.asarray(dict(camera_readers[camera_id].generic_meta_data)["cadc_plumb_bob_distortion"], dtype=float)
+        camera_meta = dict(camera_readers[camera_id].generic_meta_data)
+        stored = camera_meta.get("cadc_plumb_bob_distortion")
+        if stored is None:  # CADC-clear: the release drops the coefficients; same cameras as CADC (--calib-dir)
+            if distortion is None:
+                raise ValueError(f"{camera_id}: no cadc_plumb_bob_distortion in the camera meta; pass --calib-dir")
+            stored = distortion[camera_id]
+        coeffs = np.asarray(stored, dtype=float)
         coeffs = np.pad(coeffs, (0, max(0, 5 - len(coeffs))))[:5]
         cam_ends = camera.frames_timestamps_us[:, 1].astype(np.int64)
         picked = np.unique(np.linspace(0, len(cam_ends) - 1, min(frames, len(cam_ends))).round().astype(np.int64))
@@ -552,13 +560,26 @@ def main() -> None:
 @click.option("--frames", type=int, default=50, show_default=True, help="Camera frames per sequence")
 @click.option("--control/--no-control", default=True, show_default=True, help="Also scan re-distorted images")
 @click.option("--json-out", type=str, default=None)
-def lidar_edges(paths: Tuple[str, ...], frames: int, control: bool, json_out: Optional[str]) -> None:
-    """LiDAR-edge alignment scan of converted CADC sequences (sequence meta JSONs or their folders)."""
+@click.option(
+    "--calib-dir",
+    type=str,
+    default=None,
+    help="CADC calib/ folder supplying the plumb_bob coefficients of sequences without them in the camera meta "
+    "(CADC-clear: the 2018 calibration)",
+)
+def lidar_edges(
+    paths: Tuple[str, ...], frames: int, control: bool, json_out: Optional[str], calib_dir: Optional[str]
+) -> None:
+    """LiDAR-edge alignment scan of converted CADC / CADC-clear sequences (sequence meta JSONs or their folders)."""
     metas = []
     for p in paths:
         path = UPath(p)
         metas.append(str(path / f"{path.name}.json") if path.is_dir() else str(path))
-    results = [scan_sequence(m, frames, control) for m in metas]
+    distortion: Optional[Dict[str, List[float]]] = None
+    if calib_dir is not None:
+        calib = read_calibration(UPath(calib_dir))
+        distortion = {cid: [float(x) for x in calib.cameras[idx].distortion] for cid, (idx, _) in CAMERA_MAP.items()}
+    results = [scan_sequence(m, frames, control, distortion) for m in metas]
     report = lidar_edges_report(results)
     for g, group in report["groups"].items():
         click.echo(f"== group {g}: {'CONFIRMED' if group['confirmed'] else 'not confirmed'}")
