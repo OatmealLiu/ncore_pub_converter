@@ -118,9 +118,10 @@ INVENTORY_COLUMNS = (
 TEMPLATE_MIN_TRACKS = 20
 TEMPLATE_MIN_SCENES = 5
 TEMPLATE_MIN_SHARE = 0.10
-# Label sanity (round-2 review R2-M4): a track within SUNKEN_RANGE_M of the rig whose box floor lies more than
-# SUNKEN_DEPTH_M below the road under it and that holds no LiDAR return is mislabelled (scene_41_3: 8 vehicle tracks
-# 6.5-7 m below the road, no returns). Scenes with such a track belong in EXCLUDED_SCENES (reason bad_labels).
+# Label sanity (round-2 review R2-M4): the tracks within SUNKEN_RANGE_M of the rig whose box floor lies more than
+# SUNKEN_DEPTH_M below the road under it and that hold no LiDAR return (scene_41_3: 8 vehicle tracks 6.5-7 m below the
+# road, no returns). Reported, not applied: on the 101 selected scenes it flags 18, mostly vehicles on a lower road
+# beside or under the elevated road the truck drives on (user decision 2026-11-06); EXCLUDED_SCENES names scene_41_3.
 SUNKEN_RANGE_M = 50.0
 SUNKEN_DEPTH_M = 1.5
 
@@ -477,7 +478,7 @@ def write_inventory(
         "label_sanity": {
             "measured": sum(1 for r in results if r.get("sanity")),
             "scenes_with_sunken_tracks": sunken_scenes,
-            # a scene with a sunken track that EXCLUDED_SCENES does not name yet (the converter would convert it)
+            # flagged scenes that EXCLUDED_SCENES does not name: converted (the rule is reported, not applied)
             "not_excluded": [sc for sc in sunken_scenes if sc not in EXCLUDED_SCENES],
         },
     }

@@ -559,21 +559,69 @@ OUSTER_PACKET_MAX_PERIOD_US = 20_000  # files closer than this are 3 ms packets,
 # (OUSTER_TIME_SCENES), never shifted (user decision D1, 2026-11-06).
 OUSTER_TIME_SHIFT_US: Dict[str, Any] = {}
 # Named waivers of the per-clip Ouster time-base check (round-2 review R2-M3). A unit that is not measured FAILs its
-# batch cell and its clip unless waived here: (unit, batch) -> reason, and (clip, unit) -> reason. None named.
+# batch cell and its clip unless waived here: (unit, batch) -> reason, and (clip, unit) -> reason. User decision
+# 2026-11-06 (R2-M3 option 3, then 1): with the labelled ego boxes (--raw-root; run
+# _td_ego_all2_merged_20261106_061500, every Aeva frame at >= 5 m/s) all 27 unit x batch cells of the 101 selected
+# scenes are measured and PASS, so no cell needs a waiver, and the clip-units the check cannot measure (too few vertical
+# surfaces facing along track, mostly left of the highway, or a truck below 5 m/s) are waived on their cell. 70 clips
+# PASS, the 30 below have unmeasured units, 1 FAILs (OUSTER_TIME_SCENES).
 OUSTER_BATCH_WAIVERS: Dict[Tuple[str, int], str] = {}
-OUSTER_CLIP_WAIVERS: Dict[Tuple[str, str], str] = {}
+_OUSTER_UNMEASURED: Dict[str, Tuple[Tuple[str, ...], str]] = {  # clip -> (units not measured, usable instants)
+    "scene_28_2": (("sideward_left",), "1 usable of 193 instants"),
+    "scene_28_3": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_28_6": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_28_15": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_28_18": (("sideward_left", "sideward_right"), "sideward_left 0, sideward_right 2 usable of 193 instants"),
+    "scene_28_21": (("sideward_left",), "1 usable of 193 instants"),
+    "scene_35_3": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_35_4": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_35_5": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_35_20": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_35_23": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_35_26": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_35_31": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_36_5": (("sideward_left", "sideward_right"), "sideward_left 0, sideward_right 0 usable of 139 instants"),
+    "scene_36_33": (("sideward_left",), "0 usable of 109 instants"),
+    "scene_38_2": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_38_7": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_38_14": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_38_61": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_40_2": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_40_9": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_40_26": (("sideward_left",), "0 usable of 193 instants"),
+    "scene_42_12": (("sideward_left",), "0 usable of 14 instants"),
+    "scene_44_21": (("forward_center", "sideward_left", "sideward_right"), "no Aeva frame at >= 5 m/s"),
+    "scene_44_23": (("forward_center",), "1 usable of 15 instants"),
+    "scene_44_28": (("forward_center", "sideward_left", "sideward_right"), "no Aeva frame at >= 5 m/s"),
+    "scene_44_38": (("forward_center", "sideward_left", "sideward_right"), "no Aeva frame at >= 5 m/s"),
+    "scene_44_48": (("forward_center",), "0 usable of 10 instants"),
+    "scene_44_50": (("forward_center", "sideward_left", "sideward_right"), "no Aeva frame at >= 5 m/s"),
+    "scene_44_53": (("forward_center", "sideward_left", "sideward_right"), "no Aeva frame at >= 5 m/s"),
+}
+OUSTER_CLIP_WAIVERS: Dict[Tuple[str, str], str] = {
+    (clip, f"lidar_ouster_{unit}"): f"not measured per clip ({why}); its unit x batch cell is measured and PASSes "
+    "(user decision 2026-11-06)"
+    for clip, (units, why) in _OUSTER_UNMEASURED.items()
+    for unit in units
+}
 # Ego labels the depth / occupancy export removes self-returns with (round-1 review M4)
 MIN_EGO_LABEL_SHARE = 0.95
-# Scenes the v2 sensor sets skip for their labels (reason bad_labels; user decision 2026-11-05 for scene_41_3, then
-# the label-sanity rule of the round-2 review R2-M4: a track within 50 m whose box floor lies more than 1.5 m below the
-# road and holds no LiDAR point, measured by truckdrive-inventory): scene -> evidence
+# Scenes the v2 sensor sets skip for their labels (reason bad_labels): scene_41_3 by user decision of 2026-11-05. The
+# label-sanity rule of the round-2 review R2-M4 (a track within 50 m whose box floor lies more than 1.5 m below the road
+# and holds no LiDAR point; truckdrive-inventory) is reported, not applied: it flags 18 of the 101 selected scenes,
+# mostly vehicles on a lower road beside or under the elevated road the truck drives on (user decision 2026-11-06,
+# option 1; the validator's cuboid_floor_vs_road judges every box against the ground around it). scene -> evidence
 EXCLUDED_SCENES: Dict[str, str] = {
     "scene_41_3": "8 vehicle tracks labelled 6.5-7 m below the road with no LiDAR points (cuboid_floor_vs_road -6.5 m); "
     "the old clip has the same boxes",
 }
-# Scenes the v2 sensor sets skip because the per-clip Ouster time-base check (truckdrive-timing-check --mode ouster)
-# FAILs them (reason ouster_time; not shifted, decision D1): scene -> evidence
-OUSTER_TIME_SCENES: Dict[str, str] = {}
+# Scenes the v2 sensor sets skip because the per-clip Ouster time-base check (truckdrive-timing-check --mode ouster
+# --raw-root) FAILs them (reason ouster_time; not shifted, decision D1; user decision 2026-11-06: skip the clips that
+# still FAIL with the labelled ego boxes, run _td_ego_all2_merged_20261106_061500): scene -> evidence
+OUSTER_TIME_SCENES: Dict[str, str] = {
+    "scene_28_9": "sideward_left FAILs the per-clip check: r(-100 ms) 0.3747 < r(0) 0.4176 over 94 usable instants "
+    "(30-94 returns each, mean 50; best -150 ms with contrast 0.987, a flat curve); no ego return to drop",
+}
 
 
 def scene_exclusion(scene: str) -> Optional[Tuple[str, str]]:

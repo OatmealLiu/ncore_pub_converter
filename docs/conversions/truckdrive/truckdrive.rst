@@ -28,9 +28,13 @@ expected at its period in the clip (Ouster: full sweeps at 100 ms; batches 2-18 
 and if the truck's own cab and trailer (``ego_cab``, ``ego_trailer``) are each labelled at 95 % of the label
 instants, since downstream exports remove the truck's LiDAR self-returns with these boxes. Of the 103 scenes,
 ``scene_35_22`` fails the coverage rule (its ``sideward_right`` Ouster covers 0.224 of the clip) and ``scene_41_3``
-is excluded for its labels (vehicle boxes 6.5-7 m below the road, ``bad_labels``), so 101 scenes are converted.
-Scenes are also skipped by name when a measured rule fails them: tracks labelled below the road (``bad_labels``)
-and the per-clip Ouster time-base check (``ouster_time``). Each scene is written to
+is excluded for its labels (vehicle boxes 6.5-7 m below the road, ``bad_labels``), which leaves 101 scenes.
+``scene_28_9`` is skipped because its ``sideward_left`` Ouster fails the per-clip time-base check (``ouster_time``),
+so 100 scenes are converted. The check excludes the truck's own cab and trailer by their labelled boxes at each
+instant; units it cannot measure in a clip (few vertical surfaces facing along track, or a truck below 5 m/s) are
+accepted because every unit passes per recording batch. The inventory's label-sanity rule (tracks labelled more
+than 1.5 m below the road with no LiDAR return) is reported but not applied: on the elevated roads of batches 41-44
+it mostly flags vehicles on a lower road or under the deck (decisions of 2026-11-06). Each scene is written to
 a staging folder, checked and then moved into place. Every attempted scene gets a done marker
 (``_done/<scene>.json``); skipped scenes are listed with their reason and the coverage of each sensor or the ego
 shares in ``skipped_scenes.tsv``. Without ``--sensor-set`` every sensor found is written.

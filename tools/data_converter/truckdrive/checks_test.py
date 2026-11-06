@@ -138,7 +138,18 @@ def _result(clip: str, instants: Dict[str, int], curve: List[float]) -> Dict[str
     }
 
 
+def _without_named_waivers(test: unittest.TestCase) -> None:
+    """Run a test with empty waiver tables (the production tables name real clips such as scene_28_2)"""
+    for table in (checks.OUSTER_CLIP_WAIVERS, checks.OUSTER_BATCH_WAIVERS):
+        patcher = mock.patch.dict(table, {}, clear=True)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 class TestFailClosed(unittest.TestCase):
+    def setUp(self) -> None:
+        _without_named_waivers(self)
+
     def test_every_clip_and_cell_has_a_status(self):
         units = list(OUSTER3)
         results = [
@@ -217,6 +228,9 @@ class TestSyntheticClip(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
+
+    def setUp(self) -> None:
+        _without_named_waivers(self)
 
     def test_time_base_measured_at_zero(self):
         res = ouster_clip_curves(self.meta, n_frames=4)

@@ -35,8 +35,12 @@ from tools.data_converter.truckdrive.utils import (
     CAMS11,
     CAMS15_EXTRA,
     COARSE_CLASS_NAMES,
+    EXCLUDED_SCENES,
     LABEL_MAPPING,
     OUSTER3,
+    OUSTER_BATCH_WAIVERS,
+    OUSTER_CLIP_WAIVERS,
+    OUSTER_TIME_SCENES,
     RADAR_SENSOR_FRAMES,
     SENSOR_SETS,
     TIME_OFFSET_US,
@@ -66,6 +70,7 @@ from tools.data_converter.truckdrive.utils import (
     read_done_markers,
     read_points,
     rig_origin_for_scene,
+    scene_exclusion,
     select_sensors,
     snake_case,
     trim_trajectory,
@@ -386,6 +391,28 @@ class TestMasksAndLabels(unittest.TestCase):
             self.assertIn("camera_forward_center_medium=0.940", row["coverage"])
             self.assertIn("lidar_aeva_forward_center_wide=na", row["coverage"])
             json.loads(json.dumps(markers))  # JSON-safe
+
+
+class TestSkipDecisions(unittest.TestCase):
+    """The scene skips and the Ouster waivers of the user decisions of 2026-11-05 / 2026-11-06 (R2-M3, R2-M4)"""
+
+    def test_scene_exclusion(self):
+        self.assertEqual(sorted(EXCLUDED_SCENES), ["scene_41_3"])  # R2-M4: the label-sanity rule is not applied
+        self.assertEqual(sorted(OUSTER_TIME_SCENES), ["scene_28_9"])
+        self.assertEqual(scene_exclusion("scene_41_3"), ("bad_labels", EXCLUDED_SCENES["scene_41_3"]))
+        self.assertEqual(scene_exclusion("scene_28_9"), ("ouster_time", OUSTER_TIME_SCENES["scene_28_9"]))
+        self.assertIsNone(scene_exclusion("scene_44_23"))  # its trailer, not its time base, failed the fixed box
+
+    def test_ouster_waivers_are_named_clip_units(self):
+        self.assertEqual(OUSTER_BATCH_WAIVERS, {})  # every unit x batch cell is measured and passes
+        self.assertEqual(len(OUSTER_CLIP_WAIVERS), 42)
+        self.assertEqual(len({clip for clip, _ in OUSTER_CLIP_WAIVERS}), 30)
+        for (clip, unit), reason in OUSTER_CLIP_WAIVERS.items():
+            self.assertRegex(clip, r"^scene_\d+_\d+$")
+            self.assertIn(unit, OUSTER3)
+            self.assertIn("not measured per clip", reason)
+            # a waived clip is converted, so it must not be skipped as well
+            self.assertIsNone(scene_exclusion(clip), clip)
 
 
 if __name__ == "__main__":

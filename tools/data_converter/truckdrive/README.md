@@ -118,16 +118,19 @@ no ego labels at all (scenes per batch: 28: 9, 35: 16, 36: 4, 37: 1, 38: 19, 40:
 covers 0.224 of the clip) and `scene_41_3` is excluded for its labels (`bad_labels`, `EXCLUDED_SCENES` in `utils.py`:
 8 vehicle tracks are labelled 6.5-7 m below the road with no LiDAR points, as in the old clip; user decision
 2026-11-05). `--sensor-set all` converts excluded scenes. Scenes are also skipped by name when the per-clip Ouster
-time-base check FAILs them (`ouster_time`, `OUSTER_TIME_SCENES`; empty until the user decides on the 2026-11-06
-results, below).
+time-base check FAILs them (`ouster_time`, `OUSTER_TIME_SCENES`: `scene_28_9`, user decision 2026-11-06, below), so
+100 scenes are converted.
 
 The label-sanity rule of the inventory (a track within 50 m labelled more than 1.5 m below the road with no Aeva
 return) catches `scene_41_3` (6 such tracks), but on 2026-11-06 it also flagged 18 of the 101 selected scenes (1-4
-tracks each), so it is reported, not applied (no scene was added to `EXCLUDED_SCENES`). Most flagged tracks are not
-mislabels: in batches 41-44 the truck often drives on an elevated road, and vehicles on the road 6-9 m below hold
-hundreds to thousands of Aeva returns; of the 40 flagged tracks (with `scene_41_3`), 11 sit on the ground the Aeva
-sees around them (a lower road, or terrain below the road plane, which is extrapolated from 4-15 m), 11 have no
-returns around them, and 18 lie 4-9 m below the surface around them (for example under the deck the truck drives on).
+tracks each). It is reported, not applied (user decision 2026-11-06, round-2 review R2-M4 option 1): `EXCLUDED_SCENES`
+names only `scene_41_3`. In batches 41-44 the truck often drives on an elevated road, and a local-ground check of the
+flagged tracks (34 in 17 of the 18 scenes; it missed the 2 one-instant tracks of `scene_36_42`) finds 11 on the ground
+the Aeva sees around them (a lower road, or terrain below the road plane, which is extrapolated from 4-15 m), 14 lying
+3.9-8.7 m below the surface around them (consistent with vehicles under the deck the truck drives on, which LiDAR
+alone cannot tell from a wrong label height) and 9 without returns around them. `scene_41_3` shows the same pattern
+(4 tracks 4.8-7.9 m below the surface around them, 2 without returns around them) and stays excluded by the earlier
+decision. The validator's `cuboid_floor_vs_road` judges every box against the ground around it in the full run.
 
 Selection tools (see the module docstrings):
 
@@ -137,8 +140,8 @@ Selection tools (see the module docstrings):
   (`base_link_anchors.json`), ego-label and template-box statistics, and the label sanity (`label_sanity.tsv`,
   round-2 review R2-M4): per scene the tracks within 50 m of the rig whose box floor lies more than 1.5 m below the
   road under it (road plane of the Aeva snapshot of each label instant, `validate_sequence.estimate_road_plane`) and
-  that hold no Aeva return (`sunken_tracks`, `sunken_track_ids`). Scenes with such a track belong in
-  `EXCLUDED_SCENES` (`bad_labels`); the summary lists any that are not there yet (`label_sanity.not_excluded`);
+  that hold no Aeva return (`sunken_tracks`, `sunken_track_ids`). The rule is reported, not applied (above): the
+  summary lists the flagged scenes that are converted (`label_sanity.not_excluded`);
 - `truckdrive-summary` merges the done markers and clips of a conversion root (`converted_scenes.tsv`,
   `skipped_scenes.tsv`; with `--expected-list`, the difference to the inventory) and counts the clips whose
   sensor list differs from their sensor set (`sensors_not_ok`, exit 1 if any); the ORD jobs run it at the end;
@@ -235,24 +238,31 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   `truckdrive-timing-check --mode ouster` (round-2 review R2-M3) on the old clips (`velodyne` rig, no ego tracks):
   at up to 40 instants per clip (Aeva frames at >= 5 m/s; `--ouster-frames 0`: all of them) each unit's returns on
   vertical surfaces facing along track, selected by the unit's own sweep geometry (so the selection is the same at
-  every shift) outside the truck (`EGO_RIG_BOX_VELODYNE`, from the labelled ego tracks) and outside padded vehicle
-  boxes, are shifted by delta = -200 ... +200 ms and scored against the vertical planes of the Aeva snapshot of the
-  instant. A clip-unit needs 3 usable instants (>= 30 returns meeting a vertical plane); it FAILs if r(-100 ms) <
+  every shift) outside the truck and outside padded vehicle boxes, are shifted by delta = -200 ... +200 ms and scored
+  against the vertical planes of the Aeva snapshot of the instant. The truck is the fixed `EGO_RIG_BOX_VELODYNE`
+  (from the labelled ego tracks) and, with `--raw-root`, also the labelled ego cab / trailer boxes of the raw
+  annotation file nearest the instant (within 250 ms, padded by 0.5 m), which follow a trailer swung out in a turn. A clip-unit needs 3 usable instants (>= 30 returns meeting a vertical plane); it FAILs if r(-100 ms) <
   r(0) or if its best delta (-150 ... +150 ms) lies outside +-20 ms with a contrast <= 0.8; a unit x batch cell
   passes with its best delta within +-10 ms, a contrast <= 0.8 and r(0) < r(-100 ms). A unit that is not measured
   FAILs its clip and its cell unless `OUSTER_CLIP_WAIVERS` / `OUSTER_BATCH_WAIVERS` name it (none are named).
   Clips that FAIL are skipped (`ouster_time`), never shifted. Positive control (`--inject-shift-ms`): with -100 or
   +100 ms added to `sideward_left` in batches 28, 38 and 41, all six cells report the injected shift (+100 / +100 /
-  +110 and -100 / -100 / -90 ms) and FAIL, and all 22 measured clips FAIL in both runs. Without injection
-  (2026-11-06, the 101 clips with every Aeva frame at >= 5 m/s as an instant) all 27 unit x batch cells PASS (best
-  0 ms; +10 ms for `sideward_left` in batches 41 and 44); 70 clips PASS, 3 FAIL and 28 are not measured in at least
-  one unit, the same 3 FAILs as with 40 instants per clip (64 / 3 / 34). The FAILs are all `sideward_left`:
-  `scene_28_9` (20-79 returns per instant, flat curves with minima at -120 ... -150 ms; r(-100 ms) 0.375 < r(0)
-  0.418) and `scene_44_23` / `scene_44_48` (-30 / -40 ms; every usable instant has the trailer swung 30-45 deg,
-  beyond the fixed rig box, and ten times the usual returns: self-returns). Not measured: `sideward_left` in all 28
-  (few vertical surfaces face along track on the left of the road), all units in 5 clips of batch 44 that never
-  reach 5 m/s. Fail closed, that is 31 clips, more than the 5 the action list lets the converter skip without the
-  user, so `OUSTER_TIME_SCENES` stays empty until the user decides.
+  +110 and -100 / -100 / -90 ms) and FAIL, and all 22 measured clips FAIL in both runs (the same with `--raw-root`).
+  Without injection, with the fixed box only (2026-11-06, the 101 clips with every Aeva frame at >= 5 m/s as an
+  instant), all 27 unit x batch cells PASS (best 0 ms; +10 ms for `sideward_left` in batches 41 and 44); 70 clips
+  PASS, 3 FAIL and 28 are not measured in at least one unit. The FAILs are all `sideward_left`: `scene_28_9` and
+  `scene_44_23` / `scene_44_48` (-30 / -40 ms; every usable instant has the trailer swung 30-45 deg, beyond the fixed
+  box: self-returns). Fail closed, that is 31 clips, more than the 5 the action list lets the converter skip without
+  the user. User decision 2026-11-06 (R2-M3 option 3, then 1): re-run with the labelled ego boxes (`--raw-root`,
+  `_td_ego_all2_merged_20261106_061500`), waive the clip-units still not measured and skip the clips that still FAIL.
+  The re-run drops 10,300-31,000 selected trailer returns (summed over the instants) from `sideward_left` in 7 clips
+  of batches 41-44, and at most 98 in any other clip-unit, and changes only two clip-units: `sideward_left` of `scene_44_23` / `scene_44_48` now PASSes (flat curves, contrast 0.85 / 0.93,
+  r(0) < r(-100 ms)); all 27 cells PASS as before. 70 clips PASS, `scene_28_9` FAILs (`sideward_left`: 30-94
+  returns per instant, best -150 ms with contrast 0.987, r(-100 ms) 0.375 < r(0) 0.418; no trailer return to drop)
+  and is skipped (`OUSTER_TIME_SCENES`), and 30 clips have units the check cannot measure (42 clip-units:
+  `sideward_left` in 28 of them, where few vertical surfaces face along track on the left of the road; all units in
+  5 clips of batch 44 that never reach 5 m/s; `forward_center` of the slow `scene_44_23` / `scene_44_48`), waived in
+  `OUSTER_CLIP_WAIVERS` because their unit x batch cells are measured and PASS. 100 scenes are converted.
   The earlier `scene_28_1` evidence for -100 ms (3 of 3 samples) came from a median residual of mostly road returns
   against planes of any orientation, which is flat for the side units; at the same three instants the check finds
   0 ms wherever it measures `sideward_left`. The round-1 batch-level runs (2026-11-05: the 3 / 5 / all fastest clips
