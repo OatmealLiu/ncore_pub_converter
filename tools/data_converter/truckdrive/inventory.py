@@ -232,9 +232,9 @@ def inventory_scene(job: Tuple[str, str, Dict[str, Any]]) -> Dict[str, Any]:
                 min_labelled_seconds=opts.get("min_labelled_seconds", MIN_LABELLED_SECONDS),
                 logger=logger,
             )
-        except SceneSkipped:
-            if excluded is not None:
-                skip = SceneSkipped(scene, excluded[0], details=excluded[1])
+        except SceneSkipped as planned:
+            # a scene skipped by name keeps that reason (bad_labels / ouster_time) even when planning refuses it too
+            skip = SceneSkipped(scene, excluded[0], details=excluded[1]) if excluded is not None else planned
             row.update(reason=skip.reason, details=skip.details)
             out["skip"] = skip.to_meta()
             return out

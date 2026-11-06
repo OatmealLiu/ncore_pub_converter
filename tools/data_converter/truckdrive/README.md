@@ -241,11 +241,12 @@ Rigs differ between recording batches (8, 11 or 15 cameras, Ouster sweeps vs. pa
   every shift) outside the truck and outside padded vehicle boxes, are shifted by delta = -200 ... +200 ms and scored
   against the vertical planes of the Aeva snapshot of the instant. The truck is the fixed `EGO_RIG_BOX_VELODYNE`
   (from the labelled ego tracks) and, with `--raw-root`, also the labelled ego cab / trailer boxes of the raw
-  annotation file nearest the instant (within 250 ms, padded by 0.5 m), which follow a trailer swung out in a turn. A clip-unit needs 3 usable instants (>= 30 returns meeting a vertical plane); it FAILs if r(-100 ms) <
-  r(0) or if its best delta (-150 ... +150 ms) lies outside +-20 ms with a contrast <= 0.8; a unit x batch cell
-  passes with its best delta within +-10 ms, a contrast <= 0.8 and r(0) < r(-100 ms). A unit that is not measured
-  FAILs its clip and its cell unless `OUSTER_CLIP_WAIVERS` / `OUSTER_BATCH_WAIVERS` name it (none are named).
-  Clips that FAIL are skipped (`ouster_time`), never shifted. Positive control (`--inject-shift-ms`): with -100 or
+  annotation file nearest the instant (within 250 ms, padded by 0.5 m), which follow a trailer swung out in a turn. A
+  clip-unit needs 3 usable instants (>= 30 returns meeting a vertical plane); it FAILs if r(-100 ms) < r(0) or if its
+  best delta (-150 ... +150 ms) lies outside +-20 ms with a contrast <= 0.8; a unit x batch cell passes with its best
+  delta within +-10 ms, a contrast <= 0.8 and r(0) < r(-100 ms). A unit that is not measured FAILs its clip and its
+  cell unless `OUSTER_CLIP_WAIVERS` / `OUSTER_BATCH_WAIVERS` name it (42 clip-units are named, no cell; below). Clips
+  that FAIL are skipped (`ouster_time`), never shifted. Positive control (`--inject-shift-ms`): with -100 or
   +100 ms added to `sideward_left` in batches 28, 38 and 41, all six cells report the injected shift (+100 / +100 /
   +110 and -100 / -100 / -90 ms) and FAIL, and all 22 measured clips FAIL in both runs (the same with `--raw-root`).
   Without injection, with the fixed box only (2026-11-06, the 101 clips with every Aeva frame at >= 5 m/s as an

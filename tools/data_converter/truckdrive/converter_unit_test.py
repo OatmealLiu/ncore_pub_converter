@@ -627,6 +627,19 @@ class TestStaleClips(_Base):
 
 
 class TestInventory(_Base):
+    def test_inventory_records_a_planning_skip(self):
+        """A scene that plan_scene refuses (here: a labelled run shorter than the minimum) is a skipped row, never an
+        exception that aborts a --workers inventory (round-3 review: inventory.py had lost ``as skip``); a scene
+        skipped by name keeps its name reason"""
+        make_scene(self.root, "scene_10_926")
+        make_scene(self.root, "scene_41_3")
+        opts = {"sensor_set": "cams11_aeva7_ouster3", "min_labelled_seconds": 100.0, "label_sanity": False}
+        result = inventory_scene((str(self.root), "scene_10_926", opts))
+        self.assertEqual((result["row"]["status"], result["row"]["reason"]), ("skipped", "short_labelled_run"))
+        self.assertEqual(result["skip"]["reason"], "short_labelled_run")
+        row = inventory_scene((str(self.root), "scene_41_3", opts))["row"]
+        self.assertEqual((row["status"], row["reason"]), ("skipped", "bad_labels"))
+
     def test_inventory_selects_and_lists(self):
         from tools.data_converter.truckdrive.inventory import write_inventory
 
