@@ -25,3 +25,4 @@ ONCE, KITTI-360, TruckDrive and CADC.
    kitti360/kitti360
    truckdrive/truckdrive
    cadc/cadc
+   cadc_clear/cadc_clear

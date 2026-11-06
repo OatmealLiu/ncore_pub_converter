@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "dataset": "cadc_clear",
+  "source_frame": "cadc:base_link",
+  "definition": "road plane below CADC base_link (rear-axle centre, CADC paper Sec. IV); x, y kept",
+  "method": "dataset_constant",
+  "offset_m": [
+    0.0,
+    0.0,
+    -0.32
+  ],
+  "rotation_xyz_deg": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "nominal": {
+    "axle_height_m": 0.34,
+    "source": "rear-axle centre; Lincoln MKZ loaded tyre radius (tyre size not verified)"
+  },
+  "measurement": {
+    "tool": "measure_rig_origin --group-key cadc_date --nominal-m 0.34 (fused capture-time LiDAR road plane, 4-15 m ring)",
+    "measured_with_commit": "5ec8e4010b + uncommitted CADC-clear converter (--rig-origin source conversions)",
+    "source_json": "ncoreV4_v2/smoke_tests/cadc_r2_20261105_150611/_logs/road_cadc_clear.json",
+    "date": "2026-11-05",
+    "sequences": 15,
+    "group_key": "cadc_date",
+    "road_z_median_m": -0.305,
+    "road_z_iqr_m": 0.047,
+    "road_z_p10_p90_m": [
+      -0.334,
+      -0.254
+    ],
+    "groups": {
+      "2018_02_22": {
+        "n": 4,
+        "median_m": -0.331,
+        "iqr_m": 0.016
+      },
+      "2018_03_05": {
+        "n": 7,
+        "median_m": -0.292,
+        "iqr_m": 0.02
+      },
+      "2018_03_21": {
+        "n": 4,
+        "median_m": -0.29,
+        "iqr_m": 0.046
+      }
+    },
+    "rule_met": false,
+    "rule_note": "IQR 0.047 > 0.04 over 15 drives (bare roads); the CADC-clear median is 0.015 m above CADC's constant",
+    "cadc_reference": "tools/data_converter/cadc/rig_origin.json: 75 drives, median -0.322 m (2018 dates -0.310 / -0.324 m)",
+    "decision": "CADC's constant -0.32 m: one vehicle, base_link and calibration for CADC and CADC-clear; the CADC-clear measurement (-0.305 m) agrees within 0.02 m (residual road z +0.015 m)"
+  },
+  "vehicle": null
+}

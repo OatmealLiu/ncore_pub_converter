@@ -1,0 +1,18 @@
+CADC-clear (CADC+): clear-weather extension of the Canadian Adverse Driving Conditions (CADC) Dataset
+Copyright (c) the Waterloo Intelligent Systems Engineering (WISE) Lab, University of Waterloo
+
+This converter processes the CADC-clear data published by the WISE Lab as Segments.ai datasets
+(wiselab/public-cadc-clear-train, wiselab/public-cadc-clear-val; project page
+https://uwaterloo.ca/waterloo-intelligent-systems-engineering-lab/cadc-plus/). It is recorded with the CADC vehicle
+and sensors. The licence of the CADC+ / CADC-clear release is not stated in the downloaded release files; check the
+project page before use. The original CADC dataset is licensed under the Creative Commons
+Attribution-NonCommercial 4.0 International License (CC BY-NC 4.0) and is subject to the CADC Dataset Terms of Use of
+Scale AI, Inc. and the University of Waterloo (see ../cadc/NOTICE).
+
+Citation (CADC):
+  Pitropov, M., Garcia, D. E., Rebello, J., Smart, M., Wang, C., Czarnecki, K., Waslander, S.
+  Canadian adverse driving conditions dataset. The International Journal of Robotics
+  Research, 40(4-5):681-690, 2021.
+
+This converter reads the downloaded release files (release.json, asset-map.json and the asset files) directly and
+does not depend on the Segments.ai SDK.

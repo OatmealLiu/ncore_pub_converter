@@ -1,0 +1,98 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+load("@ncore_pip_deps//:requirements.bzl", "requirement")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("//bazel/pytest:defs.bzl", "pytest_test")
+
+exports_files(["valid_scenes.txt"])
+
+py_library(
+    name = "pylib_utils",
+    srcs = ["utils.py"],
+    deps = [
+        requirement("numpy"),
+        requirement("scipy"),
+        requirement("universal_pathlib"),
+        "//tools/data_converter/cadc:pylib_utils",
+    ],
+)
+
+py_library(
+    name = "pylib",
+    srcs = ["converter.py"],
+    data = ["rig_origin.json"],
+    # used by //tools/data_converter:smoke_test
+    visibility = ["//tools/data_converter:__pkg__"],
+    deps = [
+        ":pylib_utils",
+        requirement("click"),
+        requirement("numpy"),
+        requirement("tqdm"),
+        requirement("universal_pathlib"),
+        "//ncore:pylib",
+        "//tools/data_converter:pylib_cli",
+        "//tools/data_converter:pylib_converter_utils",
+        "//tools/data_converter/cadc:pylib_utils",
+    ],
+)
+
+py_binary(
+    name = "convert",
+    srcs = ["main.py"],
+    main = "main.py",
+    deps = [":pylib"],
+)
+
+alias(
+    name = "cadc_clear",
+    actual = ":convert",
+)
+
+pytest_test(
+    name = "pytest_utils",
+    srcs = ["utils_test.py"],
+    python_versions = ["3.11"],
+    deps = [
+        ":pylib_utils",
+        requirement("numpy"),
+        requirement("pillow"),
+        requirement("scipy"),
+        requirement("universal_pathlib"),
+        "//tools/data_converter/cadc:pylib_utils",
+    ],
+)
+
+# end-to-end conversion of a synthetic CADC+ release (no data needed)
+pytest_test(
+    name = "pytest_converter_unit",
+    size = "medium",
+    srcs = ["converter_unit_test.py"],
+    data = ["rig_origin.json"],
+    python_versions = ["3.11"],
+    deps = [
+        ":pylib",
+        ":pylib_utils",
+        requirement("numpy"),
+        requirement("pillow"),
+        requirement("scipy"),
+        requirement("universal_pathlib"),
+        "//ncore:pylib",
+        "//tools/data_converter:pylib_converter_test_utils",
+        "//tools/data_converter:pylib_converter_utils",
+        "//tools/data_converter:pylib_validate_sequence",
+        "//tools/data_converter/cadc:pylib_utils",
+    ],
+)
