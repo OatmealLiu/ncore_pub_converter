@@ -4345,6 +4345,76 @@
    }
   }
  },
+ "cadc_clear": {
+  "method": "standalone val variant of CADC (CADC+ clear val release); its clips are in cadc_full",
+  "train": 0,
+  "val": 15,
+  "val_share": 1.0,
+  "parents": 3,
+  "parents_in_both_splits": [],
+  "clips": {
+   "2018_02_22_0000": {
+    "split": "val",
+    "parent": "2018_02_22"
+   },
+   "2018_02_22_0008": {
+    "split": "val",
+    "parent": "2018_02_22"
+   },
+   "2018_02_22_0022": {
+    "split": "val",
+    "parent": "2018_02_22"
+   },
+   "2018_02_22_0023": {
+    "split": "val",
+    "parent": "2018_02_22"
+   },
+   "2018_03_05_0025": {
+    "split": "val",
+    "parent": "2018_03_05"
+   },
+   "2018_03_05_0027": {
+    "split": "val",
+    "parent": "2018_03_05"
+   },
+   "2018_03_05_0037": {
+    "split": "val",
+    "parent": "2018_03_05"
+   },
+   "2018_03_05_0039": {
+    "split": "val",
+    "parent": "2018_03_05"
+   },
+   "2018_03_05_0043": {
+    "split": "val",
+    "parent": "2018_03_05"
+   },
+   "2018_03_05_0044": {
+    "split": "val",
+    "parent": "2018_03_05"
+   },
+   "2018_03_05_0050": {
+    "split": "val",
+    "parent": "2018_03_05"
+   },
+   "2018_03_21_0053": {
+    "split": "val",
+    "parent": "2018_03_21"
+   },
+   "2018_03_21_0062": {
+    "split": "val",
+    "parent": "2018_03_21"
+   },
+   "2018_03_21_0063": {
+    "split": "val",
+    "parent": "2018_03_21"
+   },
+   "2018_03_21_0066": {
+    "split": "val",
+    "parent": "2018_03_21"
+   }
+  }
+ },
  "kitti360": {
   "method": "official 3D-box benchmark windows (239/61), per segment: val when >= 50 % of its frames lie in a val window",
   "train": 262,
@@ -6019,6 +6089,316 @@
     "val_window_share": 0.0
    }
   }
+ },
+ "cadc": {
+  "method": "official: dataset authors' OpenPCDet cadc_support ImageSets (whole sequences); val = the CADC+ snowy val drives. The full list also holds the 15 CADC-clear clips (merged dataset; their val variant is cadc_clear_val)",
+  "train": 61,
+  "val": 13,
+  "val_share": 0.176,
+  "parents": 3,
+  "parents_in_both_splits": [
+   "2018_03_06",
+   "2019_02_27"
+  ],
+  "clips": {
+   "2018_03_06_0001": {
+    "split": "val",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0002": {
+    "split": "train",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0005": {
+    "split": "train",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0006": {
+    "split": "train",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0008": {
+    "split": "val",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0009": {
+    "split": "train",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0010": {
+    "split": "train",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0012": {
+    "split": "train",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0013": {
+    "split": "train",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0015": {
+    "split": "train",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0016": {
+    "split": "val",
+    "parent": "2018_03_06"
+   },
+   "2018_03_06_0018": {
+    "split": "train",
+    "parent": "2018_03_06"
+   },
+   "2018_03_07_0001": {
+    "split": "train",
+    "parent": "2018_03_07"
+   },
+   "2018_03_07_0002": {
+    "split": "train",
+    "parent": "2018_03_07"
+   },
+   "2018_03_07_0005": {
+    "split": "train",
+    "parent": "2018_03_07"
+   },
+   "2018_03_07_0006": {
+    "split": "train",
+    "parent": "2018_03_07"
+   },
+   "2018_03_07_0007": {
+    "split": "train",
+    "parent": "2018_03_07"
+   },
+   "2019_02_27_0002": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0003": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0004": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0005": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0006": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0008": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0009": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0010": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0011": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0013": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0015": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0016": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0018": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0019": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0020": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0022": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0024": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0025": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0027": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0028": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0030": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0031": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0033": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0034": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0035": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0037": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0039": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0040": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0041": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0043": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0044": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0045": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0046": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0047": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0049": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0050": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0051": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0054": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0055": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0056": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0058": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0059": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0060": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0061": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0063": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0065": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0066": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0068": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0070": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0072": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0073": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0075": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0076": {
+    "split": "val",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0078": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0079": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0080": {
+    "split": "train",
+    "parent": "2019_02_27"
+   },
+   "2019_02_27_0082": {
+    "split": "train",
+    "parent": "2019_02_27"
+   }
+  },
+  "full": 89
  },
  "pandaset": {
   "method": "community: OpenPCDet pandaset_dataset.yaml (61/20/22, randomly chosen); its test goes to val",

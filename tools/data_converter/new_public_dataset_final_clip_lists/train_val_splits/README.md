@@ -1,12 +1,19 @@
 # Train / val splits of the final clip lists (2026-11-10)
 
 `<dataset>_train_<n>_clips.txt` and `<dataset>_val_<n>_clips.txt` split the final clip list `../<dataset>_<n>_clips.txt`.
+`<dataset>_full_<n>_clips.txt` is that final list (train and val together, in its order), one clip per line like the
+split files. CADC is the exception: CADC-clear is merged into it (below).
 For every dataset, each pair covers its final list exactly, with no clip twice. The splits are by clip: a clip is
 never cut between train and val.
-In Argoverse 2, aiMotive and TruckDrive no parent recording has clips in both splits. In KITTI-360, PandaSet and Lyft,
-which follow the benchmark or community split, parents do.
+In Argoverse 2, aiMotive and TruckDrive no parent recording has clips in both splits. In CADC, KITTI-360, PandaSet and
+Lyft, which follow the authors', benchmark or community split, parents do.
 
-CADC and CADC-clear are not split: CADC is used for training, CADC-clear for validation.
+**CADC and CADC-clear form one dataset.**
+- `cadc_full_89_clips.txt` is `../cadc_74_clips.txt` followed by `../cadc_clear_15_clips.txt`.
+- `cadc_train_61` and `cadc_val_13` split the 74 CADC clips (the authors' split, snowy weather).
+- `cadc_clear_val_15_clips.txt` is a standalone val variant (clear weather): all 15 CADC-clear clips, equal to
+  `../cadc_clear_15_clips.txt`. Their release (CADC+) is a val set.
+- So the full list is train 61 + val 13 + clear val 15.
 
 **The rule:**
 1. Where the dataset or its devkit defines a train/val split, it is used. KITTI-360's split is defined on windows of
@@ -20,6 +27,8 @@ CADC and CADC-clear are not split: CADC is used for training, CADC-clear for val
 | Argoverse 2 | **official** (raw `sensor/train`, `sensor/val`) | 700 | 148 | 17.5 % | log (848) |
 | aiMotive | **official** (`train/`, `val/` folders), 1 clip moved | 117 | 14 | 10.7 % | recording `<date>-<time>@<car>` (42) |
 | TruckDrive | **official** (devkit `metainfo.json`) | 54 | 46 | 46.0 % | batch (9) |
+| CADC (full 89) | **official** for the 74 CADC clips (the authors' OpenPCDet lists) | 61 | 13 | 17.6 % of 74 | recording day (3), 2 in both |
+| ↳ CADC-clear | standalone val variant (CADC+ val release) | – | 15 | – | recording day (3) |
 | KITTI-360 | **official** 3D-box benchmark windows, per segment | 262 | 69 | 20.8 % | drive (9), all 9 in both |
 | PandaSet | **community** (OpenPCDet; its test goes to val) | 60 | 42 | 41.2 % | recording session (3), all 3 in both |
 | Lyft | **community** (mmdetection3d) | 150 | 30 | 16.7 % | vehicle-day (76), 19 in both |
@@ -67,6 +76,23 @@ CADC and CADC-clear are not split: CADC is used for training, CADC-clear for val
 - **Note:** the official split gives 46 % val on these 100 scenes.
   - To get about 80 / 20 instead, val could keep only batches 41 + 42 (19 scenes). Those are both 5 Hz-label batches;
     batches 28–40 are labelled at 10 Hz.
+
+### CADC: the authors' split
+
+- **The split.** The CADC authors' OpenPCDet fork (`mpitropov/OpenPCDet`, branch `cadc_support`) ships
+  `data/cadc/ImageSets/train.txt` (5,600 frames) and `val.txt` (1,400), used by its `cadc_dataset.yaml` (train on train,
+  evaluate on val).
+  - The lists are per frame (`2018_03_06 0002 0000000043`), but every sequence is wholly on one side: 61 train, 14 val.
+  - The 14 val sequences are exactly the 14 snowy drives of the CADC+ val release (Segments.ai `public-cadc-val`,
+    downloaded under `raw/cadc_raw/cadc/val`). So the authors use the same val set there.
+- **On the final 74: 61 train, 13 val (17.6 %).** The val sequence `2018_03_07_0004` is not in the final list (its
+  boxes sit 0.43 m below the road in the source).
+- **Val sequences:** `2018_03_06_0001`, `0008`, `0016`, and `2019_02_27_0009`, `0016`, `0028`, `0033`, `0040`, `0043`,
+  `0054`, `0060`, `0065`, `0076`.
+- **Note: val is not separate from train.** CADC's sequences are snippets of drives on three days, and the split puts
+  two of the days on both sides: `2018_03_06` 9 train / 3 val, `2019_02_27` 47 / 10. `2018_03_07` (5) is all train.
+- **CADC-clear** (15 clear-weather drives of 2018, CADC+ val release) is merged into the dataset's full list
+  (`cadc_full_89`) and kept out of train and the snowy val. It is the standalone val variant `cadc_clear_val_15`.
 
 ### KITTI-360: official 3D-box benchmark split, per segment
 
@@ -177,4 +203,4 @@ CADC and CADC-clear are not split: CADC is used for training, CADC-clear for val
   - the devkit `metainfo.json` audit: `tmp_outputs/truckdrive_split_audit_rows.json`;
   - the aiMotive release paths, from the raw-data surveys;
   - the mmdetection3d Lyft lists (`data/lyft/{train,val}.txt`, identical to upstream `master`). The OpenPCDet PandaSet
-    lists are written into the script.
+    lists and the 14 CADC val sequences are written into the script.
