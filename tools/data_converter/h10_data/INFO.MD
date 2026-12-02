@@ -1,0 +1,2 @@
+Converted NCoreV4 without LIDAR: /lustre/fs12/portfolios/nvr/projects/nvr_dvl_research/users/mingxuanl/datasets/h10/1113_first_30
+Raw clips: /lustre/fs12/portfolios/nvr/projects/nvr_dvl_research/users/mingxuanl/datasets/h10/1113_first_30_clipgt
