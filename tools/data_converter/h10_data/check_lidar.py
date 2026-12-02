@@ -298,6 +298,87 @@ def reprojection(loader: SequenceLoaderV4, times: int, debug_dir: Optional[UPath
     return results
 
 
+def paint_alignment(
+    loader: SequenceLoaderV4, times: int, shift_px: int = 12, debug_dir: Optional[UPath] = None
+) -> Dict[str, Any]:
+    """Lane-paint check: high-intensity LiDAR ground returns (3-25 m, the top 3 % of the ground intensities) are
+    painted road markings. Projected into each camera, the local image brightness (grey minus a 8 px blur) sampled at
+    them peaks at the shift that aligns LiDAR and image: ~0 px when extrinsics, intrinsics and timing agree."""
+    lidar = loader.get_lidar_sensor(LIDAR_ID)
+    samples = []
+    for fi in _sample(lidar.frames_count, times + 2)[1:-1]:
+        pc = lidar.get_frame_point_cloud(fi, motion_compensation=True, with_start_points=False)
+        t_end = int(lidar.frames_timestamps_us[fi, 1])
+        T_world_lidar = _pose(loader, LIDAR_ID, "world", t_end)
+        xyz_world = np.asarray(pc.xyz_m_end, dtype=np.float64) @ T_world_lidar[:3, :3].T + T_world_lidar[:3, 3]
+        T_rig_world = _pose(loader, "world", "rig", t_end)
+        xyz_rig = xyz_world @ T_rig_world[:3, :3].T + T_rig_world[:3, 3]
+        horizontal = np.hypot(xyz_rig[:, 0], xyz_rig[:, 1])
+        intensity = lidar.get_frame_ray_bundle_return_intensity(fi, 0)
+        ground = (np.abs(xyz_rig[:, 2]) < 0.3) & (horizontal > 3) & (horizontal < 25)
+        if ground.sum() < 1000:
+            continue
+        paint = ground & (intensity >= np.percentile(intensity[ground], 97))
+        samples.append((xyz_world[paint], t_end))
+    out: Dict[str, Any] = {}
+    span = range(-shift_px, shift_px + 1)
+    for camera_id in loader.camera_ids:
+        camera = loader.get_camera_sensor(camera_id)
+        model = camera_model_from_parameters(camera.model_parameters, device="cpu", dtype=torch.float32)
+        ends = camera.frames_timestamps_us[:, 1].astype(np.int64)
+        score = np.zeros((len(span), len(span)))
+        n = 0
+        for pts, t_end in samples:
+            ci = int(np.argmin(np.abs(ends - t_end)))
+            t0, t1 = (int(x) for x in camera.frames_timestamps_us[ci])
+            proj = model.world_points_to_image_points_shutter_pose(
+                torch.as_tensor(pts, dtype=torch.float32),
+                torch.as_tensor(_pose(loader, "world", camera_id, t0), dtype=torch.float32),
+                torch.as_tensor(_pose(loader, "world", camera_id, t1), dtype=torch.float32),
+            )
+            uv = proj.image_points.cpu().numpy()
+            if len(uv) < 30:
+                continue
+            grey = cv2.cvtColor(np.asarray(camera.get_frame_image(ci).convert("RGB")), cv2.COLOR_RGB2GRAY).astype(
+                np.float32
+            )
+            local = grey - cv2.GaussianBlur(grey, (0, 0), 8.0)
+            h, w = local.shape
+            keep = (
+                (uv[:, 0] >= shift_px + 1)
+                & (uv[:, 0] < w - shift_px - 1)
+                & (uv[:, 1] >= shift_px + 1)
+                & (uv[:, 1] < h - shift_px - 1)
+            )
+            uv = uv[keep]
+            if debug_dir is not None and n == 0:  # first sample of each camera: the paint points in red, full size
+                image = np.ascontiguousarray(np.asarray(camera.get_frame_image(ci).convert("RGB"))[:, :, ::-1])
+                p = np.round(uv).astype(np.int64)
+                image[p[:, 1], p[:, 0]] = (0, 0, 255)
+                debug_dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(debug_dir / f"{camera_id}_paint.png"), image)
+            for iy, dy in enumerate(span):
+                for ix, dx in enumerate(span):
+                    score[iy, ix] += local[
+                        np.round(uv[:, 1] + dy).astype(np.int64), np.round(uv[:, 0] + dx).astype(np.int64)
+                    ].sum()
+            n += len(uv)
+        if n < 100:
+            out[camera_id] = {"paint_points": n, "status": "too few paint points"}
+            continue
+        score /= n
+        iy, ix = np.unravel_index(np.argmax(score), score.shape)
+        ring = np.mean([score[shift_px + dy, shift_px + dx] for dx, dy in ((8, 0), (-8, 0), (0, 8), (0, -8))])
+        out[camera_id] = {
+            "paint_points": n,
+            "best_shift_px": [int(ix) - shift_px, int(iy) - shift_px],
+            "brightness_at_0": float(score[shift_px, shift_px]),
+            "brightness_at_best": float(score[iy, ix]),
+            "brightness_8px_away": float(ring),
+        }
+    return out
+
+
 # ---------------------------------------------------------------- montage
 
 
@@ -413,6 +494,7 @@ def main(root, clips, raw_root, out_dir, frames, times, debug_edges):
             "clip": clip,
             "returns": returns_stats(loader, frames),
             "reprojection": reprojection(loader, times, debug),
+            "paint_alignment": paint_alignment(loader, times, debug_dir=debug),
         }
         if raw_root:
             interval = loader.sequence_timestamp_interval_us

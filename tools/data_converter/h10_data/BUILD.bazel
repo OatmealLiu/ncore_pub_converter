@@ -90,3 +90,40 @@ py_binary(
         "//ncore:pylib",
     ],
 )
+
+# One camera frame's LiDAR overlay as stored and with the labelled objects' motion compensated
+py_binary(
+    name = "overlay_dynamic",
+    srcs = ["overlay_dynamic.py"],
+    main = "overlay_dynamic.py",
+    deps = [
+        ":pylib",
+        requirement("click"),
+        requirement("numpy"),
+        requirement("opencv_python_headless"),
+        requirement("scipy"),
+        requirement("torch"),
+        requirement("universal_pathlib"),
+        "//ncore:pylib",
+    ],
+)
+
+# Rolling-shutter LiDAR overlays of every camera of a clip (as stored and object motion compensated)
+py_binary(
+    name = "overlay_rolling_shutter",
+    srcs = [
+        "overlay_dynamic.py",
+        "overlay_rolling_shutter.py",
+    ],
+    main = "overlay_rolling_shutter.py",
+    deps = [
+        ":pylib",
+        requirement("click"),
+        requirement("numpy"),
+        requirement("opencv_python_headless"),
+        requirement("scipy"),
+        requirement("torch"),
+        requirement("universal_pathlib"),
+        "//ncore:pylib",
+    ],
+)

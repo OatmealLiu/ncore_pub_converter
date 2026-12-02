@@ -1,10 +1,8 @@
-clipgt-0a9e768f-7d0f-46a8-92e3-b4d2770f14bb
 clipgt-117f5954-7b0d-4406-b1e7-7aef953f922d
 clipgt-1d43c613-2bb4-46ca-a093-917a01b64618
 clipgt-347cebad-8afb-467d-9140-13d53fbe0e53
 clipgt-5c231226-ce8b-4d04-be7e-321e3314bcac
 clipgt-674defc8-7d23-49e7-824c-59085bce9b42
-clipgt-6cdb0500-0b17-4aea-8646-b0c14bd01f8c
 clipgt-7e8f74ea-30f8-4965-9d41-40d4f0e1d3ba
 clipgt-828cf194-dc9b-4af0-b219-6e89e37e256e
 clipgt-9f04e4ee-511b-4156-bea7-a94a605437ec
